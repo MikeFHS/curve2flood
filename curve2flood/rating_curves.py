@@ -268,8 +268,9 @@ def calculate_interpolated_vdt(
 
     return vdt_df
 
-def Calculate_TW_D_V_ForEachCOMID_VDTDatabase(VDTDatabaseFileName: str, COMID_Unique_Flow: dict, COMID_Unique, T_Rast, W_Rast, S_Rast, TW_MultFact, V_Rast=None):
-    """Fill the top-width, WSE and slope rasters from the VDT database for one event.
+def Calculate_TW_D_V_ForEachCOMID_VDTDatabase(VDTDatabaseFileName: str | pl.DataFrame, COMID_Unique_Flow: dict, COMID_Unique, T_Rast, W_Rast, S_Rast, TW_MultFact, V_Rast=None):
+    """Fill the top-width, WSE and slope rasters from the VDT database (its file, or the table
+    ``read_vdt_database`` read from it) for one event.
 
     ``V_Rast``, when given, gets the VDT's valley slopes (``Valley_Slope``).
 
@@ -315,7 +316,7 @@ def Calculate_TW_D_V_ForEachCOMID_VDTDatabase(VDTDatabaseFileName: str, COMID_Un
 
 
 def Calculate_Depth_TopWidth_TWMax_Velocity(config: Config, COMID_Unique_Flow, COMID_Unique, T_Rast, W_Rast, S_Rast, quiet,
-                                            V_Rast=None):
+                                            V_Rast=None, vdt: pl.DataFrame | None = None):
     """Fill the per-cell rasters for one flow event and summarise each reach.
 
     Returns ``(COMID_Unique_TW, COMID_Unique_Depth, TopWidthMax, T_Rast,
@@ -323,7 +324,8 @@ def Calculate_Depth_TopWidth_TWMax_Velocity(config: Config, COMID_Unique_Flow, C
     largest top width, capped at ``TopWidthPlausibleLimit``.  With
     ``Set_Depth`` every reach gets that depth and the plausible-limit top
     width instead, and the rasters are left untouched.  ``V_Rast``, when
-    given, gets the VDT's valley slopes.
+    given, gets the VDT's valley slopes.  ``vdt`` is the VDT database already
+    read (``read_vdt_database``); it is read when None.
     """
     Set_Depth = config.set_depth
     TopWidthPlausibleLimit = config.topwidthplausiblelimit
@@ -335,8 +337,8 @@ def Calculate_Depth_TopWidth_TWMax_Velocity(config: Config, COMID_Unique_Flow, C
     elif config.print_vdt_database:
         # The VDT database is preferred over the curve file when both are given
         (COMID_Unique_TW, COMID_Unique_Depth, TopWidthMax, T_Rast, W_Rast, S_Rast) = Calculate_TW_D_V_ForEachCOMID_VDTDatabase(
-            config.print_vdt_database, COMID_Unique_Flow, COMID_Unique, T_Rast, W_Rast, S_Rast, config.tw_multfact,
-            V_Rast)
+            config.print_vdt_database if vdt is None else vdt, COMID_Unique_Flow, COMID_Unique, T_Rast, W_Rast,
+            S_Rast, config.tw_multfact, V_Rast)
     else:
         (COMID_Unique_TW, COMID_Unique_Depth, TopWidthMax, T_Rast, W_Rast, S_Rast) = Calculate_TW_D_V_ForEachCOMID_CurveFile(
             config.print_curve_file, COMID_Unique_Flow, COMID_Unique, T_Rast, W_Rast, S_Rast, config.tw_multfact)

@@ -41,7 +41,8 @@ def main_flood_ouputs(
         nrows: int,
         ncols: int,
         dem_projection: str,
-        dem_geotransform: tuple):
+        dem_geotransform: tuple,
+        read_raster=None):
     """Write the flood, depth, WSE and velocity rasters.
 
     ``Flood_Ensemble`` is the flood raster (uint8): 0 is dry, and 1-100 the
@@ -49,16 +50,19 @@ def main_flood_ouputs(
     it is returned with the water land cover, stream and water mask cells
     added as the settings ask.  ``E`` is the DEM padded by one cell; the
     FLDPLN mapper doesn't need it, and reads the DEM for ``OutWSE`` a strip
-    at a time when it is None.
+    at a time when it is None.  ``read_raster(path)`` gives the land cover
+    and the water mask, band 1 as ``Read_Raster_GDAL`` reads it, which are
+    only read: by default it reads them.
     """
     OutVEL = config.outvel
     Flood_WaterLC_and_STRM_Cells = config.flood_waterlc_and_strm_cells
     OutDEP = config.outdep
     OutWSE = config.outwse
     Flood_File = config.outfld
+    read_raster = read_raster or _band_1
 
     if Flood_WaterLC_and_STRM_Cells or OutVEL:
-        LC_array, _, _ = Read_Raster_GDAL(config.lu_raster_sameres)
+        LC_array = read_raster(config.lu_raster_sameres)
         _check_shape(LC_array, (nrows, ncols), "Land cover raster")
 
     if Flood_WaterLC_and_STRM_Cells:
@@ -67,7 +71,7 @@ def main_flood_ouputs(
 
     if config.flood_bathy_mask:
         LOG.info('Flooding the bathymetry water mask cells')
-        mask, _, _ = Read_Raster_GDAL(config.bathywatermask)
+        mask = read_raster(config.bathywatermask)
         _check_shape(mask, (nrows, ncols), "Bathymetry water mask")
         Flood_Ensemble = Flood_Bathy_Mask_in_Flood_Map(Flood_Ensemble, mask)
         del mask
@@ -131,6 +135,11 @@ def main_flood_ouputs(
 
     return Flood_Ensemble
 
+
+
+def _band_1(path: str) -> np.ndarray:
+    """Band 1 of a raster, as ``Read_Raster_GDAL`` reads it."""
+    return Read_Raster_GDAL(path)[0]
 
 
 def Flood_WaterLC_and_STRM_Cells_in_Flood_Map(Flood_Ensemble, S, LC_array, watervalue):

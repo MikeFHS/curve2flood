@@ -822,6 +822,101 @@ def test_a_batch_maps_each_run_as_it_maps_alone_reading_the_library_once(tmp_pat
     assert gdal.Open(str(tmp_path / "together" / "a_flood.tif")).ReadAsArray()[0, 0] == 33
 
 
+def _kernel_valley(folder):
+    """A stream along row 10 of a valley whose sides rise 0.5 m a 30 m cell (dem.tif), its VDT database, land cover
+    with water across row 14 and a water mask across row 6, for the kernel-weighted mapper; their settings."""
+    rows, _ = np.mgrid[0:21, 0:20]
+    _write(folder / "dem.tif", (100.0 + 0.5 * np.abs(rows - 10)).astype(np.float32), gdal.GDT_Float32)
+    pd.DataFrame({"COMID": 1, "Row": 10, "Col": range(2, 18), "Elev": 100.0, "QBaseflow": 5.0, "Slope": 0.001,
+                  "q_1": 10.0, "q_2": 20.0, "t_1": 70.0, "t_2": 200.0, "wse_1": 101.0, "wse_2": 102.0,
+                  "v_1": 1.0, "v_2": 2.0}).to_parquet(folder / "vdt.parquet")
+    land, mask = np.ones((21, 20), np.uint8), np.zeros((21, 20), np.uint8)
+    land[14], mask[6] = 80, 1
+    _write(folder / "water.tif", mask, gdal.GDT_Byte)
+    land_inputs = _velocity_inputs(folder)
+    _write(folder / "land.tif", land, gdal.GDT_Byte)
+    return {"DEM_File": folder / "dem.tif", "Print_VDT_Database": folder / "vdt.parquet", "Make_Output_GPKG": False,
+            "Flood_WaterLC_and_STRM_Cells": True, "LAND_WaterValue": 80, "Flood_Bathy_Mask": True,
+            "BathyWaterMask": folder / "water.tif", **land_inputs}
+
+
+def test_a_batch_of_kernel_maps_reads_what_they_share_once_and_maps_each_as_alone(tmp_path, monkeypatch):
+    """Three kernel-weighted runs of one valley, a flow file of three events and two of one, mapped together: each
+    run's rasters are what it maps alone, but the DEM, the VDT database, its stream cells, the land cover and the
+    water mask are read once for all of them.  Alone, each run reads each of them once, however many events it has.
+    The arrays read are shared read-only."""
+    inputs = _kernel_valley(tmp_path)
+    flows = {"a": {"q_a": [12.0], "q_b": [15.0], "q_c": [18.0]}, "b": {"q": [15.0]}, "c": {"q": [19.0]}}
+    for name, columns in flows.items():
+        pd.DataFrame({"COMID": [1], **columns}).to_csv(tmp_path / f"flows_{name}.csv", index=False)
+
+    def settings(name, folder):
+        folder.mkdir(exist_ok=True)
+        outputs = {"OutFLD": folder / f"{name}_flood.tif", "OutDEP": folder / f"{name}_depth.tif"}
+        if name == "b":
+            outputs.update(OutWSE=folder / f"{name}_wse.tif", OutVEL=folder / f"{name}_velocity.tif")
+        return {**inputs, "COMID_Flow_File": tmp_path / f"flows_{name}.csv", **outputs}
+
+    reads = []
+    for module, name in ((core, "read_padded_dem"), (core, "read_vdt_database"), (core, "_stream_cells"),
+                         (core, "Read_Raster_GDAL")):
+        def counted(*args, _read=getattr(module, name), _name=name, **kwargs):
+            reads.append(_name)
+            return _read(*args, **kwargs)
+        monkeypatch.setattr(module, name, counted)
+    every_input = ["Read_Raster_GDAL", "Read_Raster_GDAL", "_stream_cells", "read_padded_dem", "read_vdt_database"]
+
+    for name in flows:
+        Curve2Flood_MainFunction(args=settings(name, tmp_path / "alone"), quiet=True)
+    assert sorted(reads) == sorted(every_input * 3)
+    reads.clear()
+
+    spread = core.spread_stream_cells
+    dems = []
+    monkeypatch.setattr(core, "spread_stream_cells", lambda *args: (dems.append(args[5]), spread(*args))[1])
+    Curve2Flood_Batch([settings(name, tmp_path / "together") for name in flows], quiet=True)
+
+    assert sorted(reads) == sorted(every_input)
+    assert len(dems) == 5 and all(dem is dems[0] for dem in dems) and not dems[0].flags.writeable
+    names = sorted(path.name for path in (tmp_path / "alone").iterdir())
+    assert len(names) == 8 and names == sorted(path.name for path in (tmp_path / "together").iterdir())
+    for name in names:
+        alone = gdal.Open(str(tmp_path / "alone" / name)).ReadAsArray()
+        together = gdal.Open(str(tmp_path / "together" / name)).ReadAsArray()
+        assert np.array_equal(alone, together, equal_nan=True), name
+    flood = gdal.Open(str(tmp_path / "together" / "b_flood.tif")).ReadAsArray()
+    assert (flood[10] == 100).all() and (flood[14] == 100).all() and (flood[6] == 100).all()
+
+
+def test_a_batch_reads_a_shared_file_again_once_a_run_has_written_over_it(tmp_path, monkeypatch):
+    """A kernel-weighted run on a DEM, a run that burns ARC's bathymetry into that DEM's file, and another
+    kernel-weighted run on it, in one batch: the second reads the burned DEM, as it does alone after the first two,
+    and not the first's copy."""
+    inputs = _kernel_valley(tmp_path)
+    bathy = np.full((21, 20), np.nan, np.float32)
+    bathy[10, 2:18] = 98.0
+    _write(tmp_path / "bathy.tif", bathy, gdal.GDT_Float32)
+    _write(tmp_path / "burned.tif", gdal.Open(str(tmp_path / "dem.tif")).ReadAsArray(), gdal.GDT_Float32)
+    pd.DataFrame({"COMID": [1], "q": [15.0]}).to_csv(tmp_path / "flows.csv", index=False)
+
+    def kernel(name):
+        return {**inputs, "DEM_File": tmp_path / "burned.tif", "COMID_Flow_File": tmp_path / "flows.csv",
+                "OutDEP": tmp_path / f"{name}_depth.tif"}
+    burn = {"DEM_File": tmp_path / "dem.tif", "BATHY_Out_File": tmp_path / "bathy.tif",
+            "FSOutBATHY": tmp_path / "burned.tif", "Bathy_Use_Banks": True}
+
+    reads, read_padded_dem = [], core.read_padded_dem
+    monkeypatch.setattr(core, "read_padded_dem", lambda *args: (reads.append(1), read_padded_dem(*args))[1])
+    Curve2Flood_Batch([kernel("before"), burn, kernel("after")], quiet=True)
+    assert len(reads) == 2
+    Curve2Flood_MainFunction(args=kernel("alone"), quiet=True)
+
+    before, after, alone = (gdal.Open(str(tmp_path / f"{name}_depth.tif")).ReadAsArray()
+                            for name in ("before", "after", "alone"))
+    assert np.array_equal(after, alone, equal_nan=True)
+    assert after[10, 5] == pytest.approx(before[10, 5] + 2.0)
+
+
 def test_a_flow_file_has_at_most_655_events_and_no_negative_flow(tmp_path):
     path = tmp_path / "flows.csv"
     pd.DataFrame(np.ones((2, 657)), columns=["COMID"] + [f"q{i}" for i in range(656)]).to_csv(path, index=False)

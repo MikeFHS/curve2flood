@@ -10,7 +10,10 @@ Everything on this page is importable from `curve2flood`.
 
 `Curve2Flood_Batch` runs several input files at once, as `Curve2Flood_MainFunction` runs each. The FLDPLN flood maps
 among them that share a library are mapped together: reading the library takes most of a flood map's time, so it is
-read once for all of their flow events (as many as fit in memory) rather than twice for each run.
+read once for all of their flow events (as many as fit in memory) rather than twice for each run. The files the runs
+share are also read once for all of them: the kernel-weighted flood maps' DEM, VDT database and stream cells, and
+every flood map's land cover and water mask. Each is kept only until the last run that reads it has finished, and is
+read again after a run writes over it. The maps are the same as each run's alone.
 
 ```python
 from curve2flood import Curve2Flood_Batch
