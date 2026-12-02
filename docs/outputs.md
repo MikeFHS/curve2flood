@@ -10,7 +10,12 @@ periods. Curve2Flood maps each event, then combines them.
 
 `OutFLD`: 8-bit whole numbers. 0 is dry. With one flow event a flooded cell is 100; with several, a cell holds the percentage of the events that flooded it, rounded down. A run maps at most 655 events.
 
-Each event's map, and the combined map, keeps only the flooded patches that touch a stream cell. A patch is a group of
+With `Model_Type: Stochastic` the flow file's single event is mapped `Stochastic_Simulations` times, each
+simulation's flows perturbed (see [Stochastic Mapping](stochastic.md)), and a cell holds the percentage of the
+simulations that flood it, rounded down but at least 1 where any does: 100 where every simulation floods it, 0 where
+none does.
+
+Each event's map (or simulation's), and the combined map, keeps only the flooded patches that touch a stream cell. A patch is a group of
 flooded cells joined through any of their 8 neighbours. With `Flood_WaterLC_and_STRM_Cells`, the stream cells and the
 land cover's water cells are flooded in the combined map, and with `Flood_Bathy_Mask`, the cells of
 `BathyWaterMask`.
@@ -20,7 +25,8 @@ With `Make_Output_GPKG`, the extent is also written as polygons, to a GeoPackage
 
 ## Depth
 
-`OutDEP`: 32-bit floats, in metres. A cell's depth is the deepest of the events, measured from the DEM. A flooded cell
+`OutDEP`: 32-bit floats, in metres. A cell's depth is the deepest of the events (or simulations), measured from
+the DEM. A flooded cell
 with no depth of its own, such as a stream or water cell flooded by `Flood_WaterLC_and_STRM_Cells` or
 `Flood_Bathy_Mask`, takes the depth of the nearest flooded cell that has one, or 0.01 m if there is none. Dry cells
 are -9999, the raster's no-data value.

@@ -52,6 +52,7 @@ nav:
     - Kernel-Weighted Mapper: kernel_weighted.md
     - Multi-Point Interpolation Mapper: multi_point.md
     - FLDPLN Mapper: fldpln.md
+    - Stochastic Mapping: stochastic.md
     - Bathymetry: bathymetry.md
     - Development: development.md
   - License: license.md

@@ -43,10 +43,17 @@ indices, ``row * ncols + col``, of the grid a Parquet library records in its
 metadata (``library_metadata``), so a flood map needs no DEM to place them.
 """
 from .library_writer import library_metadata
-from .mapping import FloodDepths, library_sources, make_fldpln_flood_map, segment_depths
+from .mapping import (
+    FloodDepths,
+    library_sources,
+    make_fldpln_flood_map,
+    segment_depths,
+    simulation_flood_bits,
+    simulation_segment_depths,
+)
 
 __all__ = ["FloodDepths", "build_fldpln_library", "library_metadata", "library_sources", "make_fldpln_flood_map",
-           "segment_depths"]
+           "segment_depths", "simulation_flood_bits", "simulation_segment_depths"]
 
 
 def __getattr__(name):

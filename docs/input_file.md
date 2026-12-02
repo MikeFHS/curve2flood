@@ -44,10 +44,11 @@ library (see [FLDPLN Mapper](fldpln.md#inputs)). Mapping a flood (for any of `Ou
 | `OutVEL` | `LU_Raster_SameRes` and `LU_Manning_n`. Not available with `Set_Depth`. |
 | `Flood_WaterLC_and_STRM_Cells` | `LU_Raster_SameRes`. |
 | `Flood_Bathy_Mask` | `BathyWaterMask`, which has to exist. |
+| `Model_Type: Stochastic` | A flow file of a single flow event. Not available with `Set_Depth`, nor with `LocalFloodOption`. |
 
 Before it reads anything, a run checks that every file it reads exists, and that the folder of every file it
 writes exists and can be written to, and stops naming all that don't. It also stops if the flow file has more
-than 655 flow events or a negative flow.
+than 655 flow events or a negative flow, or, with `Model_Type: Stochastic`, more than one event.
 
 ## Input files
 
@@ -88,6 +89,19 @@ See [Outputs](outputs.md) for what each one contains.
 | `Flood_Bathy_Mask` | False | Always flood the cells of `BathyWaterMask` (above 0). |
 | `LAND_WaterValue` | 80 | The land cover's water class: 80 in ESA WorldCover, 11 in NLCD. |
 | `Set_Depth` | | Map one fixed depth instead of the flows: every stream cell of `Stream_File` floods to this depth (m) above the DEM, with a top width of `TopWidthPlausibleLimit`. Kernel-weighted and multi-point mappers only. `FloodSpreader_SpecifyDepth` is the same key; `Set_Depth` wins if both are given. Off when missing or 0 or less. |
+
+## Stochastic mapping
+
+Map the flow file's single event many times, each simulation's flows perturbed, rather than once (see
+[Stochastic Mapping](stochastic.md)).
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `Model_Type` | Deterministic | `Deterministic` maps each flow event once; `Stochastic` maps the flow file's single event `Stochastic_Simulations` times, and `OutFLD` gives each cell the percentage of the simulations that flood it. |
+| `Stochastic_Simulations` | 100 | How many simulations, 1 to 655. With 100, each is 1% of the flood raster. |
+| `Stochastic_Flow_Sigma` | 0.3 | The flow's error, shared by every reach of a simulation: the standard deviation of the natural log of the factor each flow is multiplied by. 0.3 puts 95% of the simulations' flows within a factor of 1.8 of the flow file's. 0 or more. |
+| `Stochastic_Reach_Sigma` | 0.2 | Each reach's own error of its rating curves (its Manning's n, slope and channel), drawn for each reach on its own, in the same units. 0 or more. |
+| `Stochastic_Seed` | 0 | Picks each reach's own errors. The same seed gives the same map, and a reach the same flows in every run (tile) it is in. |
 
 ## FLDPLN mapper
 
