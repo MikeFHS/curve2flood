@@ -91,17 +91,38 @@ def Calculate_TW_D_V_ForEachCOMID_CurveFile(CurveParamFileName: str, COMID_Uniqu
         S_Rast,
     )
 
+# ARC writes a cell's baseflow as its QBaseflow, but puts the flow that stands for it among the cell's VDT flows
+# ARC_BASEFLOW_MARGIN (its BASEFLOW_MARGIN, arc.rating_curve) below it. So a flow up to BASEFLOW_REACH below QBaseflow
+# is taken for the baseflow: ARC's margin and half as much again, for a QBaseflow and flows rounded to 3 decimals
+# apart, and FLOAT32_REACH of QBaseflow (two float32 spacings) more, as both are read as float32
+ARC_BASEFLOW_MARGIN = 0.001
+BASEFLOW_REACH = 1.5 * ARC_BASEFLOW_MARGIN
+FLOAT32_REACH = 2.0 ** -22
+
 @njit("float32(float32, float32[:], float32[:])", cache=True)
 def Find_TopWidth_at_Baseflow_when_using_VDT(QB, flow_values, top_width_values):
-    """Top width at the first VDT flow that is at least the baseflow ``QB``.
+    """Top width at the baseflow ``QB``: at the first VDT flow that is at least ``QB``, or that falls short of it by
+    no more than ``BASEFLOW_REACH`` (and ``FLOAT32_REACH`` of it), as the flow ARC puts just below the baseflow, in
+    its place, does.  Without such a flow (a cell ARC gave none), that is the first flow at or above ``QB``.
 
     Returns the last top width when ``QB`` is above every flow.
     """
-    idx = np.searchsorted(flow_values, QB, side="left")
+    lowest = np.float32(np.float64(QB) - BASEFLOW_REACH - abs(np.float64(QB)) * FLOAT32_REACH)
+    idx = np.searchsorted(flow_values, lowest, side="left")
     if idx >= len(flow_values):
         return top_width_values[-1]
     else:
         return top_width_values[idx]
+
+@njit(cache=True)
+def top_widths_at_baseflow(qb, flow_values, top_width_values):
+    """``Find_TopWidth_at_Baseflow_when_using_VDT`` of each VDT row (float32 baseflows ``qb``, and flows and top
+    widths a row each), float32."""
+    out = np.empty(qb.size, dtype=np.float32)
+    for i in range(qb.size):
+        out[i] = Find_TopWidth_at_Baseflow_when_using_VDT(qb[i], flow_values[i], top_width_values[i])
+
+    return out
 
 @njit("float32(float32[:], float32[:], float32)", cache=True)
 def interp1d_numba(x: np.ndarray, y: np.ndarray, xi: float) -> float:
@@ -152,7 +173,8 @@ def vdt_interpolate(flow: np.ndarray,
     extrapolated below the first flow), with the WSE kept at or above the
     cell's elevation ``elev`` and the depth at least 1 mm.  Depths are
     measured from ``elev``.  The top width is at least the top
-    width at baseflow ``qb``, and is then multiplied by ``tw_mult_fact``.
+    width at baseflow ``qb`` (``Find_TopWidth_at_Baseflow_when_using_VDT``),
+    and is then multiplied by ``tw_mult_fact``.
     """
     top_width = np.empty_like(flow)
     depth = np.empty_like(flow)
@@ -538,6 +560,41 @@ def calculate_interpolated_vdt(
         ).drop("q01", "q99")
 
     return vdt_df
+
+@njit(cache=True)
+def _held_velocities(flow: np.ndarray, flow_values: np.ndarray, vel_values: np.ndarray) -> np.ndarray:
+    """Each VDT row's velocity at its flow (float32): interpolated linearly in its curve, and beyond the curve's
+    flows held at its first or last velocity, never below 0."""
+    vel = np.empty(flow.size, dtype=np.float32)
+    for i in range(flow.size):
+        q = flow_values[i]
+        held = np.float32(min(max(flow[i], q[0]), q[-1]))
+        vel[i] = max(interp1d_numba(q, vel_values[i], held), np.float32(0.0))
+
+    return vel
+
+def arc_velocities(vdt_df: pl.DataFrame, COMID_Unique_Flow: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """ARC's velocity at each cell of the VDT database (``read_vdt_database``'s table) whose reach has a flow in
+    ``COMID_Unique_Flow``: its ``v_*`` curve, the whole cross section's discharge over its area, at that flow.
+    Returns ``(rows, cols, velocity)``.
+
+    Beyond the curve's flows the velocity is held at its first or last value, not extrapolated as
+    ``vdt_interpolate`` extrapolates the WSE: ARC writes two flows close about the baseflow, and the curve's first
+    segment, extrapolated below them, ran to tens of m/s.  Within each reach, the cells outside the 1st-99th
+    percentile of velocity are dropped, as ``calculate_interpolated_vdt`` drops them.
+    """
+    flows = pl.DataFrame(data=list(COMID_Unique_Flow.items()), schema=['COMID', 'Flow'], orient='row')
+    df = vdt_df.select('COMID', 'Row', 'Col', cs.starts_with('q_'), cs.starts_with('v_')).join(flows, on='COMID',
+                                                                                                  how='inner')
+    velocity = _held_velocities(df['Flow'].to_numpy().astype(np.float32),
+                                df.select(cs.starts_with('q_')).to_numpy().astype(np.float32),
+                                df.select(cs.starts_with('v_')).to_numpy().astype(np.float32))
+    df = df.select('COMID', 'Row', 'Col').with_columns(pl.Series('Velocity', velocity)).drop_nans(subset=['Velocity'])
+    df = df.with_columns(
+        pl.col('Velocity').quantile(0.01).over('COMID').alias('q01'),
+        pl.col('Velocity').quantile(0.99).over('COMID').alias('q99'),
+    ).filter(pl.col('Velocity').is_between(pl.col('q01'), pl.col('q99')))
+    return df['Row'].to_numpy(), df['Col'].to_numpy(), df['Velocity'].to_numpy()
 
 def Calculate_TW_D_V_ForEachCOMID_VDTDatabase(VDTDatabaseFileName: str | pl.DataFrame, COMID_Unique_Flow: dict, COMID_Unique, T_Rast, W_Rast, S_Rast, TW_MultFact, V_Rast=None):
     """Fill the top-width, WSE and slope rasters from the VDT database (its file, or the table

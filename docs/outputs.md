@@ -50,12 +50,19 @@ mapper with the same weights, the multi-point mapper by interpolation, and the F
 cell its nearest stream cell's slope, averaged over the 3 x 3 cells around it. A cell takes the steepest slope of the
 events. A flooded cell with no velocity takes the nearest flooded cell's, or 0.01 m/s. Dry cells are NaN.
 
+With the VDT database, whatever the mapper, the velocity keeps to ARC's: each stream cell's `v_*` curve (the cross
+section's discharge over its area) at its reach's largest flow, held at the curve's ends rather than extrapolated, and
+at least 0.01 m/s. Each flooded cell gets its nearest stream cell's, spread as the FLDPLN mapper spreads the slopes.
+The stream cells, and the channels when there are valley slopes (below), take it as it is; the other cells take
+Manning's velocity, but never more. ARC's is the cross section's mean, so in a flood over the banks the
+channel's velocity runs low.
+
 Over the floodplain of a meandering river the water doesn't follow the channel: it runs straight down the valley, at
 the valley's slope, which is the stream's times its sinuosity. With the stream's slope there, the floodplain's
 velocity comes out about $1/\sqrt{\text{sinuosity}}$ of what it should be. So when the VDT database has the valley's slope (`Valley_Slope`, which ARC writes with
-`Valley_Sections`), the kernel-weighted and FLDPLN mappers spread it outisde the channels. The channels are the cells within half
-the baseflow top width of a stream cell, and keep the stream's slope: a stream cell's baseflow top width is the VDT's
-at the first flow at or above `QBaseflow`, and the median of its reach's cells' is taken, so that a cross section
+`Valley_Sections`), the kernel-weighted and FLDPLN mappers spread it outside the channels. The channels are the cells within half
+the baseflow top width of a stream cell, and keep the stream's slope: a stream cell's baseflow top width is its top
+width at baseflow (see [Key Concepts](key_concepts.md)), and the median of its reach's cells' is taken, so that a cross section
 whose rating curve tops its banks below that flow doesn't make a channel of its floodplain.
 
 ## Bathymetry

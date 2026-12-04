@@ -20,8 +20,8 @@ $$
 
 so a Manning's n off by some factor raises the water just as a flow off by that factor does. Each simulation
 therefore multiplies each reach's flow by a factor, and reads every stream cell's water surface and top width off its
-own rating curves (the VDT database or curve file) at that flow, exactly as a flow event's are read. The water surface
-varies as the rating curves say it does: a narrow valley's water rises more than a wide floodplain's for the same
+own rating curves (the VDT database or curve file) at that flow, exactly as a flow event's are read. A
+narrow valley's water rises more than a wide floodplain's for the same
 error, which an error added to the water surface itself would miss.
 
 Reach $r$'s flow in simulation $s$ is its flow in the flow file times
@@ -66,38 +66,24 @@ The flow file must hold a single event. `Set_Depth` and `LocalFloodOption` can't
 
 ## How the simulations are mapped
 
-A stochastic run's rasters are, to the last bit, those of a deterministic run whose flow file held the simulations'
-flows as its events. But rather than mapping them one at a time, the kernel-weighted and FLDPLN mappers map them
+Rather than mapping them one at a time, the kernel-weighted and FLDPLN mappers map them
 together:
 
 - **Rating curves.** Every stream cell's rating curves are read at every simulation's flow at once, and each
   simulation's outlying cells dropped as for a flow event (see [Key Concepts](key_concepts.md#rating-curves)).
 - **Kernel-weighted mapper.** The grid is spread a band of a few rows at a time, a simulation at a time, in sums of
   the band's rows alone, with the stream cells in the order a flow event takes them. Each simulation's flood is kept
-  as one bit of each cell, and the largest depth and slope as they are found; no simulation has a raster of sums.
-- **FLDPLN mapper.** Each simulation's segment depths come from one walk of the reaches for all of them, and the
-  library is read once for all of them. A library row floods its cell in the simulations whose depth for its segment
-  is at least the cell's DTF plus the least water that floods it (`FLDPLN_Min_Flood_Depth`, less the cell's fill):
-  with each segment's simulations sorted by depth, they are found by bisection and set as one mask of bits. The
+  as one bit of each cell, and the largest depth and slope as they are found.
+- **FLDPLN mapper.** Each simulation's segment depths come from one walk of the reaches for all of them. A library 
+  row floods its cell in the simulations whose depth for its segment
+  is at least the cell's DTF plus the least water that floods it (`FLDPLN_Min_Flood_Depth`, minus the cell's fill):
+  with each segment's simulations sorted by depth. The
   largest depth over the simulations is that of each segment's deepest simulation, so it takes no more than one
   event's.
 - **Patches.** Every simulation's patches touching a stream cell are traced at once, from the stream cells, a cell's
   bits together, touching only the cells reached.
 
-The multi-point mapper maps its simulations one at a time, as flow events.
-
-With 100 simulations, on a 20-core machine (28 threads), the runs took (warm, the median of three):
-
-| Run | Grid | Deterministic | Simulations as flow events | Stochastic |
-| --- | --- | --- | --- | --- |
-| Karnali, FLDPLN (45M-row library) | 1964 × 1804 | 0.66 s, 380 MB | 7.1 s, 1.5 GB | 0.93 s, 430 MB |
-| US tile, FLDPLN | 4320 × 4320 | 0.89 s, 640 MB | 21.4 s, 2.0 GB | 1.22 s, 720 MB |
-| US tile, kernel-weighted | 4320 × 4320 | 0.80 s, 700 MB | 11.0 s, 920 MB | 1.50 s, 740 MB |
-| Karnali, kernel-weighted (top widths up to 6 km) | 1964 × 1804 | 0.27 s, 320 MB | 3.9 s, 390 MB | 1.19 s, 400 MB |
-
-(Windows 11; Linux took about as long.) The kernel-weighted mapper's time is mostly its spreading, which grows with
-the simulations and with the square of the top widths; the FLDPLN mapper's is mostly reading the library, which it
-does once whatever the simulations.
+The multi-point mapper maps its simulations one at a time.
 
 ## References
 

@@ -45,10 +45,12 @@ from curve2flood.outputs import (
 )
 from curve2flood.rating_curves import (
     Calculate_Depth_TopWidth_TWMax_Velocity,
+    arc_velocities,
     calculate_interpolated_vdt,
     read_vdt_database,
     simulate_vdt,
     stream_cell_simulations,
+    top_widths_at_baseflow,
 )
 from curve2flood.spreaders.fldpln import (
     FloodDepths,
@@ -554,20 +556,18 @@ def channel_cells(VDTDatabaseFileName: str, nrows: int, ncols: int, dx: float, d
     valley's slope: the stream's times its sinuosity.  So outside the channels
     the velocity takes the valley's slope, where the VDT gives it.
 
-    A stream cell's baseflow top width is the VDT's at the first flow at or
-    above its ``QBaseflow``, as in ``Find_TopWidth_at_Baseflow_when_using_VDT``,
-    and a reach's is the median of its cells': on tight synthetic meanders, a
-    few cross sections' rating curves top their banks below that flow, and
-    their own top widths, up to 700 m, made channels six times the channel's
-    area of the floodplain.
+    A stream cell's baseflow top width is the VDT's at its ``QBaseflow``, as
+    the kernel-weighted mapper's top widths are held at or above it
+    (``Find_TopWidth_at_Baseflow_when_using_VDT``: at the flow ARC puts just
+    below the baseflow, or else the first flow at or above it), and a reach's
+    is the median of its cells'.
     """
     vdt = _scan_table(VDTDatabaseFileName).select(
         'COMID', 'Row', 'Col', 'QBaseflow', cs.starts_with('q_'), cs.starts_with('t_')).collect()
     flows = vdt.select(cs.starts_with('q_')).to_numpy().astype(np.float32, copy=False)
     top_widths = vdt.select(cs.starts_with('t_')).to_numpy().astype(np.float32, copy=False)
     baseflow = vdt['QBaseflow'].to_numpy().astype(np.float32, copy=False)
-    first = np.minimum((flows < baseflow[:, None]).sum(axis=1), flows.shape[1] - 1)
-    cell_width = top_widths[np.arange(len(vdt)), first].astype(np.float64)
+    cell_width = top_widths_at_baseflow(baseflow, flows, top_widths).astype(np.float64)
     half_width = pl.DataFrame({'COMID': vdt['COMID'], 'width': cell_width}).select(
         pl.col('width').median().over('COMID') / 2.0).to_series().to_numpy()
     channel = np.zeros((nrows, ncols), dtype=np.bool_)
@@ -835,6 +835,33 @@ def _write_vdt_slopes(vdt: pl.DataFrame, simulations, S_Rast, V_Rast):
         V_Rast[rows, cols] = vdt['Valley_Slope'].to_numpy()[at]
 
 
+def _largest_flows(simulations: SimulatedFlows | None, flow_file: str, num_flows: int) -> dict:
+    """Each reach's largest flow over a run's simulations, or else over the flow file's first ``num_flows`` events,
+    read at once: a missing flow is 0 and a reach listed twice keeps its last row, as
+    ``FindFlowRateForEachCOMID_Ensemble`` reads them."""
+    if simulations is not None:
+        return dict(zip(simulations.reach_ids.tolist(), simulations.flows.max(axis=1).tolist()))
+
+    table = _scan_flows(flow_file)
+    names = table.collect_schema().names()
+    events = pl.col(names[1:num_flows + 1]).cast(pl.Float64).fill_nan(0.0).fill_null(0.0)
+    largest = table.select(pl.col(names[0]).alias('reach'), pl.max_horizontal(events).alias('flow')).collect()
+    return dict(zip(largest['reach'].to_list(), largest['flow'].to_list()))
+
+
+def _arc_velocity_cells(vdt: pl.DataFrame, flows: dict, nrows: int, ncols: int,
+                        one_based: bool) -> StreamCellValues:
+    """ARC's velocity at each of the VDT database's cells at its reach's flow (``arc_velocities``), on the grid
+    (rows and columns counted from 1 when ``one_based``); a cell listed twice keeps the larger."""
+    rows, cols, velocity = arc_velocities(vdt, flows)
+    rows, cols = rows.astype(np.int64) - one_based, cols.astype(np.int64) - one_based
+    inside = (rows >= 0) & (rows < nrows) & (cols >= 0) & (cols < ncols)
+    cells, at = np.unique(rows[inside] * ncols + cols[inside], return_inverse=True)
+    values = StreamCellValues(cells, ncols, np.nan)
+    np.fmax.at(values.values, at, velocity[inside].astype(np.float32))
+    return values
+
+
 def _fldpln_simulation_depths(config: Config, vdt: pl.DataFrame, simulations: SimulatedFlows, S_Rast, V_Rast,
                               fldpln: _FldplnInputs) -> list[np.ndarray | None]:
     """Each of a stochastic run's simulations' segment depths on the FLDPLN library (``segment_depths``), as
@@ -1010,6 +1037,17 @@ def _spread_flood_steps(
         vdt = shared.vdt(config.print_vdt_database) if shared is not None else \
             read_vdt_database(config.print_vdt_database)
 
+    # ARC's velocity at the stream cells, at their reaches' largest flows, which the velocity raster keeps to (see
+    # create_velocity): from the VDT database, whatever the mapper, and just its flow and velocity curves when the
+    # mapper hasn't read it
+    arc_velocity = None
+    if config.outvel and config.print_vdt_database and not set_depth:
+        curves = vdt if vdt is not None else _scan_table(config.print_vdt_database).select(
+            'COMID', 'Row', 'Col', cs.starts_with('q_'), cs.starts_with('v_')).collect()
+        arc_velocity = _arc_velocity_cells(curves, _largest_flows(simulations, config.comid_flow_file, num_flows),
+                                           nrows, ncols, one_based)
+        del curves
+
     # A stochastic kernel-weighted or FLDPLN flood map maps its simulations together, rather than as events
     together = simulations is not None and _MAP_SIMULATIONS_TOGETHER and config.mapper in (KERNEL_WEIGHTED, FLDPLN)
 
@@ -1052,7 +1090,7 @@ def _spread_flood_steps(
         counts = counts_of_patches_holding(bits, S)
         del bits
         return (percent_of_simulations(counts, num_flows), S, fill_below_dem, channel, S_Rast, V_Rast, Depth_Max,
-                Slope_Max)
+                Slope_Max, arc_velocity)
 
     # How many events flooded each cell: uint16 holds MAX_FLOW_EVENTS
     Flood_Ensemble = np.zeros((nrows, ncols), dtype=np.uint16 if num_flows > 1 else np.uint8)
@@ -1094,7 +1132,7 @@ def _spread_flood_steps(
 
     flood = (percent_of_simulations(Flood_Ensemble, num_flows) if simulations is not None else
              _percent_of_events(Flood_Ensemble, num_flows))
-    return flood, S, fill_below_dem, channel, S_Rast, V_Rast, Depth_Max, Slope_Max
+    return flood, S, fill_below_dem, channel, S_Rast, V_Rast, Depth_Max, Slope_Max, arc_velocity
 
 def _percent_of_events(counts: np.ndarray, num_flows: int) -> np.ndarray:
     """The percentage of the ``num_flows`` flow events that flooded each cell, from how many did (``counts``, uint8
@@ -1263,12 +1301,13 @@ def _run_steps(config: Config, num_flows: int | None, quiet: bool, flood_vdt_cel
                      create_weightbox(TW_for_WeightBox_ElipseMask, dx, dy))
 
     if config.needs_flood_map:
-        flood_ensemble, S, fill_below_dem, channel, S_Rast, V_Rast, Depth_Max, Slope_Max = yield from _spread_flood_steps(
+        (flood_ensemble, S, fill_below_dem, channel, S_Rast, V_Rast, Depth_Max, Slope_Max,
+         arc_velocity) = yield from _spread_flood_steps(
             config, E, nrows, ncols, WeightBox, TW_for_WeightBox_ElipseMask, dx, dy, dem_projection, quiet=quiet,
             flood_vdt_cells=flood_vdt_cells, num_flows=num_flows, shared=shared)
         main_flood_ouputs(flood_ensemble, fill_below_dem, S, S_Rast, V_Rast, Depth_Max, Slope_Max, channel, config, E,
                           nrows, ncols, dem_projection, dem_geotransform,
-                          read_raster=None if shared is None else shared.raster)
+                          read_raster=None if shared is None else shared.raster, arc_velocity=arc_velocity)
     else:
         yield
 
