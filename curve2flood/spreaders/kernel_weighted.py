@@ -3,6 +3,8 @@ import numba
 import numpy as np
 from numba import njit, prange
 
+from curve2flood._memory import sparse_zeros
+
 # Cell states of FloodAllLocalAreas
 _DRY, _WET, _REACHED = 0, 1, 2
 
@@ -113,6 +115,32 @@ def spread_stream_cells(RR, CC, top_widths, water_surfaces, slopes, E, nrows, nc
                    WeightBox, TW_for_WeightBox_ElipseMask, TopWidthPlausibleLimit, Set_Depth, valley_slopes, channel,
                    4 * numba.get_num_threads())
 
+@njit(cache=True, inline="always")
+def _rounded(water_surface):
+    """A stream cell's WSE, rounded to the centimetre."""
+    return np.round(water_surface, 2)
+
+@njit(cache=True, inline="always")
+def _water_and_reach(top_width, water_surface, ground, Set_Depth, TopWidthPlausibleLimit, TW_m, dx, dy):
+    """A stream cell's WSE (float64) and how many cells its water reaches from it, -1 where it spreads nothing: its
+    top width (capped at ``TW_m``) in cells, from its own ``top_width`` and ``water_surface`` (rounded to the
+    centimetre), or with ``Set_Depth > 0`` its ground plus ``Set_Depth`` and ``TopWidthPlausibleLimit``.  A cell
+    without a top width, or whose water isn't a millimetre above its ground, spreads nothing."""
+    if Set_Depth > 0.0:
+        WSE = float(ground + Set_Depth)
+        COMID_TW_m = TopWidthPlausibleLimit
+    else:
+        # ARC results for this cell
+        WSE = _rounded(water_surface)
+        COMID_TW_m = top_width
+
+    if COMID_TW_m < 0.00001 or (WSE - ground) < 0.001:
+        return WSE, -1
+
+    COMID_TW_m = min(COMID_TW_m, TW_m)
+    # How many cells the top width reaches from the stream cell
+    return WSE, int(max(np.round(COMID_TW_m / dx), np.round(COMID_TW_m / dy)))
+
 @njit(cache=True, parallel=True)
 def _spread(RR, CC, T_cells, W_cells, S_cells, E, nrows, ncols, TW_m, dx, dy, LocalFloodOption, WeightBox,
             TW_for_WeightBox_ElipseMask, TopWidthPlausibleLimit, Set_Depth, V_cells, channel, n_bands):
@@ -135,15 +163,9 @@ def _spread(RR, CC, T_cells, W_cells, S_cells, E, nrows, ncols, TW_m, dx, dy, Lo
     for i in range(num_nonzero):
         r = RR[i]
         c = CC[i]
-        if Set_Depth>0.0:
-            WSE = float(E[r,c] + Set_Depth)
-            COMID_TW_m = TopWidthPlausibleLimit
-        else:
-            # ARC results for this cell
-            WSE = np.round(W_cells[i], 2)
-            COMID_TW_m = T_cells[i]
-
-        if COMID_TW_m < 0.00001 or (WSE - E[r,c]) < 0.001:
+        WSE, COMID_TW = _water_and_reach(T_cells[i], W_cells[i], E[r, c], Set_Depth, TopWidthPlausibleLimit, TW_m,
+                                         dx, dy)
+        if COMID_TW < 0:
             continue
 
         SLOPE = 0.0
@@ -153,11 +175,6 @@ def _spread(RR, CC, T_cells, W_cells, S_cells, E, nrows, ncols, TW_m, dx, dy, Lo
         VALLEY_SLOPE = SLOPE
         if has_valley:
             VALLEY_SLOPE = float(V_cells[i])
-
-        COMID_TW_m = min(COMID_TW_m, TW_m)
-
-        # How many cells the top width reaches from the stream cell
-        COMID_TW = int(max(np.round(COMID_TW_m / dx), np.round(COMID_TW_m / dy)))
 
         r_min = max(r - COMID_TW, 1)
         r_max = min(r + COMID_TW + 1, nrows + 1)
@@ -302,3 +319,187 @@ def _row_bands(skip, windows, nrows, n_bands):
     for k in range(1, n_bands + 1):
         bands[k] = max(bands[k], bands[k - 1])
     return bands
+
+# Rows of a band of the stochastic spread (see spread_simulations): its sums are a band's alone, whatever the
+# simulations, so they stay in cache
+_SIMULATION_BAND_ROWS = 8
+# Tasks of bands (see _spread_simulations) a thread
+_TASKS_A_THREAD = 4
+
+def simulation_reaches(RR, CC, T, W, E, TW_m, dx, dy) -> np.ndarray:
+    """How many cells each stream cell's water reaches from it in each simulation (int16, -1 where it spreads
+    nothing; see ``_water_and_reach``), from its top width ``T`` and WSE ``W`` (simulations by stream cells, the
+    stream cells ``(RR[i], CC[i])`` of the padded DEM ``E``) and each simulation's cap on the top widths ``TW_m``."""
+    return _simulation_reaches(RR, CC, T, W, E, np.asarray(TW_m, np.float64), float(dx), float(dy))
+
+@njit(cache=True, parallel=True)
+def _simulation_reaches(RR, CC, T, W, E, TW_m, dx, dy):
+    """``simulation_reaches``, a simulation a thread."""
+    n, m = T.shape
+    reaches = np.empty((n, m), dtype=np.int16)
+    for s in prange(n):
+        for i in range(m):
+            _, cells = _water_and_reach(T[s, i], W[s, i], E[RR[i], CC[i]], -1.0, 0.0, TW_m[s], dx, dy)
+            reaches[s, i] = cells
+    return reaches
+
+def spread_simulations(RR, CC, reaches, W, slopes, valley_slopes, channel, E, nrows, ncols, WeightBox,
+                       TW_for_WeightBox_ElipseMask, with_depth, flood_stream_cells):
+    """The kernel-weighted mapper's flood (see ``create_kernel_weighted_spread_map`` and ``_kernel_maps``) in each of
+    several simulations of one flow event, without a raster of sums for any of them.
+
+    ``reaches`` and ``W`` are the stream cells' reaches (``simulation_reaches``)
+    and WSEs, a row for each simulation and a column for each stream cell
+    ``(RR[i], CC[i])``.  The slopes and valley slopes, one a stream cell, are
+    the same in every simulation.  Each band of ``_SIMULATION_BAND_ROWS`` rows
+    is spread a simulation at a time, in sums of its own rows alone, with the
+    stream cells in the order the mapper takes them: each simulation's flood
+    is the mapper's to the last bit.  With ``flood_stream_cells`` the stream
+    cells flood in every simulation.
+
+    Returns ``(bits, depth, slope)``: ``bits[:, :, s // 64]`` is a uint64
+    raster with bit ``s % 64`` set where simulation ``s`` floods; ``depth``
+    (with ``with_depth``) and ``slope`` (with ``slopes``) are the largest
+    depth and slope (at least 0.0002) over the simulations that flood a cell,
+    float32, -inf where none does, else None.
+    """
+    # Set aside as they are first written: only the flooded cells' bits are
+    bits = sparse_zeros((nrows, ncols, (reaches.shape[0] + 63) // 64), np.uint64)
+    depth, slope = _spread_simulations(
+        RR, CC, reaches, W, slopes, valley_slopes, channel, E, nrows, ncols, WeightBox, TW_for_WeightBox_ElipseMask,
+        with_depth, flood_stream_cells, _TASKS_A_THREAD * numba.get_num_threads(), _SIMULATION_BAND_ROWS, bits)
+    return bits, depth if with_depth else None, slope if slopes is not None else None
+
+@njit(cache=True, parallel=True, error_model='numpy')
+def _spread_simulations(RR, CC, reaches, W, S_cells, V_cells, channel, E, nrows, ncols, WeightBox,
+                        TW_for_WeightBox_ElipseMask, with_depth, flood_stream_cells, n_tasks, band_rows, bits):
+    """``spread_simulations``, its bands shared among ``n_tasks`` tasks, into ``bits`` (zeros)."""
+    n, m = reaches.shape
+    words = (n + 63) // 64
+    has_slope = S_cells is not None
+    has_valley = V_cells is not None
+    has_channel = channel is not None
+    depth_max = np.full((nrows, ncols) if with_depth else (1, 1), -np.inf, dtype=np.float32)
+    slope_max = np.full((nrows, ncols) if has_slope else (1, 1), -np.inf, dtype=np.float32)
+    TWmask = TW_for_WeightBox_ElipseMask
+
+    # Each stream cell's widest reach over the simulations
+    reach = np.full(m, -1, dtype=np.int64)
+    for i in prange(m):
+        for s in range(n):
+            reach[i] = max(reach[i], reaches[s, i])
+
+    widest = 0
+    for i in range(m):
+        widest = max(widest, reach[i])
+
+    # Each task's bands are every n_tasks-th, so that each meets crowded and empty rows alike
+    n_bands = (nrows + band_rows - 1) // band_rows
+    n_tasks = min(n_bands, n_tasks)
+    for task in prange(n_tasks):
+        # Kept at 0 between uses: only the cells a simulation's windows reached are set back
+        wse_sums = np.zeros((band_rows, ncols + 2), dtype=np.float32)
+        totals = np.zeros((band_rows, ncols + 2), dtype=np.float32)
+        slope_sums = np.zeros((band_rows if has_slope else 1, ncols + 2), dtype=np.float32)
+        near = np.empty(m, dtype=np.int64)
+        for band in range(task, n_bands, n_tasks):
+            # Rows b0 to b1 of the padded grid, and the stream cells that reach them in any simulation (RR ascends)
+            b0 = 1 + band * band_rows
+            b1 = min(b0 + band_rows, nrows + 1)
+            n_near = 0
+            for i in range(np.searchsorted(RR, b0 - widest), np.searchsorted(RR, b1 + widest)):
+                if RR[i] + reach[i] >= b0 and RR[i] - reach[i] < b1:
+                    near[n_near] = i
+                    n_near += 1
+
+            for s in range(n):
+                # The rows and columns the windows reach
+                top, bottom, left, right = b1, b0, ncols + 1, 1
+                for k in range(n_near):
+                    i = near[k]
+                    COMID_TW = reaches[s, i]
+                    if COMID_TW < 0:
+                        continue
+
+                    r = RR[i]
+                    lo = max(r - COMID_TW, 1, b0)
+                    hi = min(r + COMID_TW + 1, nrows + 1, b1)
+                    if lo >= hi:
+                        continue
+
+                    c = CC[i]
+                    WSE = np.float64(_rounded(W[s, i]))
+
+                    SLOPE = 0.0
+                    if has_slope:
+                        SLOPE = float(S_cells[i])
+
+                    VALLEY_SLOPE = SLOPE
+                    if has_valley:
+                        VALLEY_SLOPE = float(V_cells[i])
+
+                    c_min = max(c - COMID_TW, 1)
+                    c_max = min(c + COMID_TW + 1, ncols + 1)
+                    top, bottom = min(top, lo), max(bottom, hi)
+                    left, right = min(left, c_min), max(right, c_max)
+                    w_c_min = TWmask - (c - c_min)
+                    width = c_max - c_min
+                    for rr in range(lo, hi):
+                        # As create_kernel_weighted_spread_map adds them
+                        weights = WeightBox[TWmask + rr - r, w_c_min:w_c_min + width]
+                        sums = wse_sums[rr - b0, c_min:c_max]
+                        weight_sums = totals[rr - b0, c_min:c_max]
+                        for b in range(width):
+                            sums[b] = np.float32(np.float64(sums[b]) + WSE * np.float64(weights[b]))
+                            weight_sums[b] += weights[b]
+
+                        if has_slope:
+                            slopes_row = slope_sums[rr - b0, c_min:c_max]
+                            for b in range(width):
+                                slope = SLOPE
+                                if has_channel and not channel[rr - 1, c_min + b - 1]:
+                                    slope = VALLEY_SLOPE
+                                slopes_row[b] += np.float32(slope) * weights[b]
+
+                # The band's flood in this simulation, as _spread and _kernel_maps find it, where windows reached
+                word = s >> 6
+                bit = np.uint64(1) << np.uint64(s & 63)
+                for rr in range(top, bottom):
+                    for c in range(left, right):
+                        elevation = E[rr, c]
+                        total = totals[rr - b0, c]
+                        wse_sum = wse_sums[rr - b0, c]
+                        totals[rr - b0, c] = 0.0
+                        wse_sums[rr - b0, c] = 0.0
+                        slope_sum = np.float32(0.0)
+                        if has_slope:
+                            slope_sum = slope_sums[rr - b0, c]
+                            slope_sums[rr - b0, c] = 0.0
+
+                        if not (elevation > -9998.0 and wse_sum > elevation * total):
+                            continue
+
+                        water = wse_sum / total
+                        if not water > elevation:
+                            continue
+
+                        bits[rr - 1, c - 1, word] |= bit
+                        if with_depth:
+                            depth = water - elevation
+                            depth_max[rr - 1, c - 1] = max(depth_max[rr - 1, c - 1], depth)
+
+                        if has_slope:
+                            value = slope_sum / total
+                            if value <= 0:
+                                value = np.float32(0.0002)
+                                
+                            slope_max[rr - 1, c - 1] = max(slope_max[rr - 1, c - 1], value)
+
+    if flood_stream_cells:
+        for word in range(words):
+            count = min(64, n - 64 * word)
+            every = ~np.uint64(0) if count == 64 else (np.uint64(1) << np.uint64(count)) - np.uint64(1)
+            for i in range(m):
+                bits[RR[i] - 1, CC[i] - 1, word] = every
+
+    return depth_max, slope_max

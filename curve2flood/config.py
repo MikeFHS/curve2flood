@@ -15,6 +15,13 @@ Mapper = Literal["Curve2Flood-Kernel Weighted", "Curve2Flood-Multi-Point Interpo
 MAPPERS = get_args(Mapper)
 KERNEL_WEIGHTED, MULTI_POINT, FLDPLN = MAPPERS
 
+ModelType = Literal["Deterministic", "Stochastic"]
+DETERMINISTIC, STOCHASTIC = get_args(ModelType)
+
+# The most flow events, or simulations of a stochastic run, one run maps: its flood counter is uint16, and 100 times
+# this fits it
+MAX_FLOW_EVENTS = 655
+
 # Other names for some keys, from FloodSpreader and ARC (see Config._normalize_keys)
 _ALIASES = {'floodspreader_specifydepth', 'floodlocalonly', 'aroutbathy'}
 # FloodSpreader's keys that Curve2Flood doesn't use, beside those it reads under other names (_ALIASES): its input
@@ -100,6 +107,15 @@ class Config:
     land_watervalue: int = 80
     # Flood every stream cell of stream_file this deep instead of mapping the flows; off at 0 or less
     set_depth: float = -1.1
+
+    # Stochastic flood maps (see curve2flood.stochastic): the flow file's single event mapped
+    # stochastic_simulations times, each reach's flow multiplied by exp(flow_sigma * z + reach_sigma * z_reach),
+    # z drawn once a simulation for every reach and z_reach for each reach on its own
+    model_type: ModelType = DETERMINISTIC
+    stochastic_simulations: int = 100
+    stochastic_flow_sigma: float = 0.3
+    stochastic_reach_sigma: float = 0.2
+    stochastic_seed: int = 0
 
     # FLDPLN mapper
     flow_direction_file: str | None = None
@@ -260,11 +276,25 @@ class Config:
         
         if not math.isfinite(self.mpi_wse_sanity_tolerance_m):
             raise ValueError(f'MPI_WSE_Sanity_Tolerance_m must be finite, not {self.mpi_wse_sanity_tolerance_m!r}.')
-        
+
+        if not 1 <= self.stochastic_simulations <= MAX_FLOW_EVENTS:
+            raise ValueError(f'Stochastic_Simulations must be 1 to {MAX_FLOW_EVENTS}, not '
+                             f'{self.stochastic_simulations!r}.')
+        for key, value in (('Stochastic_Flow_Sigma', self.stochastic_flow_sigma),
+                           ('Stochastic_Reach_Sigma', self.stochastic_reach_sigma)):
+            if not math.isfinite(value) or value < 0.0:
+                raise ValueError(f'{key} must be finite and 0 or more, not {value!r}.')
+
         if not self.needs_flood_map:
             return
 
         fldpln = self.mapper == FLDPLN
+        if self.stochastic:
+            if self.uses_set_depth:
+                raise ValueError("Model_Type Stochastic varies the flows, so it cannot be used with Set_Depth "
+                                 "(FloodSpreader_SpecifyDepth).")
+            if self.mapper == KERNEL_WEIGHTED and self.localfloodoption:
+                raise ValueError("Model_Type Stochastic is not supported with LocalFloodOption (FloodLocalOnly).")
         if self.uses_set_depth and fldpln:
             raise ValueError("Set_Depth (FloodSpreader_SpecifyDepth) is not supported by the FLDPLN mapper.")
         if self.uses_set_depth and self.outvel:
@@ -299,6 +329,12 @@ class Config:
         if self.flood_bathy_mask and not path_exists(self.bathywatermask):
             raise ValueError(f"Flood_Bathy_Mask floods the cells of BathyWaterMask, and {self.bathywatermask} "
                              f"doesn't exist.")
+
+    @property
+    def stochastic(self) -> bool:
+        """Whether the run maps its single flow event stochastic_simulations times, its flows perturbed, rather than
+        once (see curve2flood.stochastic)."""
+        return self.model_type == STOCHASTIC
 
     @property
     def uses_set_depth(self) -> bool:

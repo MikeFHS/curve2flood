@@ -7,6 +7,7 @@ surface elevation (WSE), velocity and an optional topobathymetric DEM.
 # built-in imports
 import math
 import os
+from collections import Counter
 from dataclasses import dataclass
 
 # third-party imports
@@ -19,6 +20,7 @@ from pyproj import CRS, Geod
 
 from curve2flood import LOG
 from curve2flood._ids import as_ids, id_dtype
+from curve2flood._patches import counts_of_patches_holding
 from curve2flood._raster import (
     Grid,
     Read_Raster_GDAL,
@@ -28,7 +30,14 @@ from curve2flood._raster import (
     read_into,
 )
 from curve2flood.bathymetry import create_bathymetry
-from curve2flood.config import FLDPLN, KERNEL_WEIGHTED, MULTI_POINT, Config, is_parquet
+from curve2flood.config import (
+    FLDPLN,
+    KERNEL_WEIGHTED,
+    MAX_FLOW_EVENTS,
+    MULTI_POINT,
+    Config,
+    is_parquet,
+)
 from curve2flood.outputs import (
     accumulate_positive_max,
     main_flood_ouputs,
@@ -36,8 +45,12 @@ from curve2flood.outputs import (
 )
 from curve2flood.rating_curves import (
     Calculate_Depth_TopWidth_TWMax_Velocity,
+    arc_velocities,
     calculate_interpolated_vdt,
     read_vdt_database,
+    simulate_vdt,
+    stream_cell_simulations,
+    top_widths_at_baseflow,
 )
 from curve2flood.spreaders.fldpln import (
     FloodDepths,
@@ -45,14 +58,26 @@ from curve2flood.spreaders.fldpln import (
     library_sources,
     make_fldpln_flood_map,
     segment_depths,
+    simulation_flood_bits,
+    simulation_segment_depths,
 )
-from curve2flood.spreaders.kernel_weighted import spread_stream_cells
+from curve2flood.spreaders.kernel_weighted import (
+    simulation_reaches,
+    spread_simulations,
+    spread_stream_cells,
+)
+from curve2flood.stochastic import (
+    SimulatedFlows,
+    percent_of_simulations,
+    simulation_flows,
+)
 from curve2flood.streamcell_values import StreamCellValues
 
 gdal.UseExceptions()
 
-# The most flow events one run maps
-MAX_FLOW_EVENTS = 655
+# Whether a stochastic kernel-weighted or FLDPLN flood map maps its simulations together (spread_simulations,
+# simulation_flood_bits), rather than one at a time as the flow events of a deterministic run: they give the same map
+_MAP_SIMULATIONS_TOGETHER = True
 # The decimals, of a metre, a geographic DEM's cell size is rounded to (see convert_cell_size)
 CELL_SIZE_DECIMALS = 6
 
@@ -284,7 +309,8 @@ def Curve2Flood(config: Config, E, B, RR, CC, nrows, ncols, dx, dy, COMID_Unique
                 fldpln_library,
                 V_Rast=None,
                 channel=None,
-                sources=None,):
+                sources=None,
+                vdt=None,):
     """Map one flow event with the configured mapper.
 
     Returns ``(flood, depth, slope)`` on the DEM grid; ``depth`` and ``slope``
@@ -293,7 +319,9 @@ def Curve2Flood(config: Config, E, B, RR, CC, nrows, ncols, dx, dy, COMID_Unique
     FLDPLN mapper reads neither.  ``V_Rast`` gets the stream cells' valley
     slopes, and the kernel-weighted mapper's slope outside the ``channel``
     is theirs (see ``channel_cells``).  ``sources`` are the FLDPLN library's
-    stream pixels and fills (``library_sources``).
+    stream pixels and fills (``library_sources``).  ``vdt`` is the VDT
+    database already read (``read_vdt_database``), for the kernel-weighted
+    mapper not to read it again; it is read when None.
     """
     if config.mapper == FLDPLN:
         return _make_fldpln_flood_map(
@@ -334,7 +362,7 @@ def Curve2Flood(config: Config, E, B, RR, CC, nrows, ncols, dx, dy, COMID_Unique
 
     (_, _, TopWidthMax, T_Rast, W_Rast, S_Rast) = Calculate_Depth_TopWidth_TWMax_Velocity(
          config, COMID_Unique_Flow, COMID_Unique,
-         T_Rast, W_Rast, S_Rast, quiet, V_Rast)
+         T_Rast, W_Rast, S_Rast, quiet, V_Rast, vdt)
 
     LOG.info('Creating Rough Flood Map Data...')
 
@@ -460,6 +488,21 @@ def check_flow_file(FlowFileName: str) -> int:
     
     return len(events)
 
+def check_single_event(config: Config, num_flows: int):
+    """Raise a ValueError if ``config``'s run is stochastic and its flow file's ``num_flows`` events aren't 1: a
+    stochastic run maps one event many times (see curve2flood.stochastic)."""
+    if config.stochastic and num_flows != 1:
+        raise ValueError(f"Model_Type Stochastic maps a single flow event, and the flow file {config.comid_flow_file} "
+                         f"has {num_flows}: give it one event's flows (a COMID column and one of flows).")
+
+
+def stochastic_flows(config: Config) -> SimulatedFlows:
+    """The flows of each of a stochastic run's simulations (see ``simulation_flows``)."""
+    return simulation_flows(FindFlowRateForEachCOMID_Ensemble(config.comid_flow_file, 0),
+                            config.stochastic_simulations, config.stochastic_flow_sigma,
+                            config.stochastic_reach_sigma, config.stochastic_seed)
+
+
 def _warn_reaches_without_flows(FlowFileName: str, stream_ids: np.ndarray):
     """Say which reaches with stream cells have no flow in the flow file, and how many of its reaches have no
     stream cell: the ones without a flow don't flood."""
@@ -513,20 +556,18 @@ def channel_cells(VDTDatabaseFileName: str, nrows: int, ncols: int, dx: float, d
     valley's slope: the stream's times its sinuosity.  So outside the channels
     the velocity takes the valley's slope, where the VDT gives it.
 
-    A stream cell's baseflow top width is the VDT's at the first flow at or
-    above its ``QBaseflow``, as in ``Find_TopWidth_at_Baseflow_when_using_VDT``,
-    and a reach's is the median of its cells': on tight synthetic meanders, a
-    few cross sections' rating curves top their banks below that flow, and
-    their own top widths, up to 700 m, made channels six times the channel's
-    area of the floodplain.
+    A stream cell's baseflow top width is the VDT's at its ``QBaseflow``, as
+    the kernel-weighted mapper's top widths are held at or above it
+    (``Find_TopWidth_at_Baseflow_when_using_VDT``: at the flow ARC puts just
+    below the baseflow, or else the first flow at or above it), and a reach's
+    is the median of its cells'.
     """
     vdt = _scan_table(VDTDatabaseFileName).select(
         'COMID', 'Row', 'Col', 'QBaseflow', cs.starts_with('q_'), cs.starts_with('t_')).collect()
     flows = vdt.select(cs.starts_with('q_')).to_numpy().astype(np.float32, copy=False)
     top_widths = vdt.select(cs.starts_with('t_')).to_numpy().astype(np.float32, copy=False)
     baseflow = vdt['QBaseflow'].to_numpy().astype(np.float32, copy=False)
-    first = np.minimum((flows < baseflow[:, None]).sum(axis=1), flows.shape[1] - 1)
-    cell_width = top_widths[np.arange(len(vdt)), first].astype(np.float64)
+    cell_width = top_widths_at_baseflow(baseflow, flows, top_widths).astype(np.float64)
     half_width = pl.DataFrame({'COMID': vdt['COMID'], 'width': cell_width}).select(
         pl.col('width').median().over('COMID') / 2.0).to_series().to_numpy()
     channel = np.zeros((nrows, ncols), dtype=np.bool_)
@@ -624,25 +665,80 @@ class _FldplnInputs:
 
 
 class _Shared:
-    """What the FLDPLN flood maps of several runs share (see ``Curve2Flood_Batch``): ``_FldplnInputs``, read once for
-    every run with the same library, flow directions, stream table and grid, and while their flow events are queued,
-    each VDT database, read once for every run that has it."""
+    """What the runs of a batch share (see ``Curve2Flood_Batch``), each read once for every run that reads it.
+
+    - The FLDPLN flood maps' ``_FldplnInputs``, for every run with the same
+      library, flow directions, stream table and grid.
+    - The files listed by ``_cached_reads``: each VDT database, a
+      kernel-weighted flood map's DEM (padded, see ``read_padded_dem``),
+      stream cells and weight box, and every flood map's land cover and water
+      mask.  Each is let go of once every run that reads it has finished, or
+      when a run writes over its file, and the VDT databases also once every
+      FLDPLN flow event is queued.  Their arrays are made read-only: every run
+      reads the same one.
+    """
 
     def __init__(self, configs: list[Config]):
         # Libraries whose fill_below_dem a run's OutWSE needs
         self._with_wse = {self._key(c, None) for c in configs if _batched(c) and c.outwse}
         self._inputs = {}
-        self._vdts = {}
+        # The files read, by (what they were read as, _file_key(path), whatever else the reading took)
+        self._files = {}
+        # How many of the runs still to finish read each file
+        self._readers = Counter(path for config in configs for path in {_file_key(p) for p in _cached_reads(config)})
+
+    def _read(self, kind: str, path: str, read, *args):
+        """``read()``, the file at ``path`` read as ``kind`` (with ``args``), once."""
+        key = (kind, _file_key(path), *args)
+        if key not in self._files:
+            value = read()
+            for array in value if isinstance(value, tuple) else (value,):
+                if isinstance(array, np.ndarray):
+                    array.flags.writeable = False
+            self._files[key] = value
+        return self._files[key]
 
     def vdt(self, path: str) -> pl.DataFrame:
-        """The VDT database at ``path`` (``read_vdt_database``), read once."""
-        if str(path) not in self._vdts:
-            self._vdts[str(path)] = read_vdt_database(path)
-        return self._vdts[str(path)]
+        """The VDT database at ``path`` (``read_vdt_database``)."""
+        return self._read('vdt', path, lambda: read_vdt_database(path))
+
+    def dem(self, path: str, nrows: int, ncols: int) -> np.ndarray:
+        """The DEM at ``path``, padded (``read_padded_dem``)."""
+        return self._read('dem', path, lambda: read_padded_dem(path, nrows, ncols), nrows, ncols)
+
+    def weightbox(self, dem_path: str, tw: int, dx: float, dy: float) -> np.ndarray:
+        """``create_weightbox(tw, dx, dy)``, kept as long as the DEM at ``dem_path`` it was made for."""
+        return self._read('weightbox', dem_path, lambda: create_weightbox(tw, dx, dy), tw, dx, dy)
+
+    def stream_cells(self, path: str, nrows: int, ncols: int, one_based: bool) -> tuple[np.ndarray, np.ndarray]:
+        """The stream cells of the VDT or curve file at ``path`` (``_stream_cells``)."""
+        return self._read('stream cells', path, lambda: _stream_cells(nrows, ncols, path, one_based), nrows, ncols,
+                          one_based)
+
+    def raster(self, path: str) -> np.ndarray:
+        """Band 1 of the raster at ``path``, as ``Read_Raster_GDAL`` reads it."""
+        return self._read('raster', path, lambda: Read_Raster_GDAL(path)[0])
+
+    def release(self, kind: str, path: str):
+        """Let go of the file at ``path`` read as ``kind`` now, unless a run still to finish besides the one asking
+        reads it too."""
+        if self._readers[_file_key(path)] <= 1:
+            for key in [key for key in self._files if key[:2] == (kind, _file_key(path))]:
+                del self._files[key]
 
     def forget_vdts(self):
         """Let go of the VDT databases, once every flow event is queued: the depths are mapped without them."""
-        self._vdts.clear()
+        for key in [key for key in self._files if key[0] == 'vdt']:
+            del self._files[key]
+
+    def finished(self, config: Config):
+        """Let go of the files no run still to finish reads, now that ``config``'s has, and of those it wrote over."""
+        for path in {_file_key(p) for p in _cached_reads(config)}:
+            self._readers[path] -= 1
+        written = {_file_key(path) for path in config.output_paths().values()}
+        for key in list(self._files):
+            if key[1] in written or self._readers[key[1]] <= 0:
+                del self._files[key]
 
     @staticmethod
     def _key(config: Config, shape) -> tuple:
@@ -662,12 +758,126 @@ def _batched(config: Config) -> bool:
     return config.mapper == FLDPLN and config.needs_flood_map
 
 
-def _queue_fldpln_event(config: Config, vdt: pl.DataFrame, COMID_Unique_Flow, S_Rast, V_Rast,
-                        fldpln: _FldplnInputs) -> int:
-    """Queue one flow event on the FLDPLN library (``FloodDepths``): its segments' depths, from the WSE of ``vdt``,
-    the run's VDT database (``read_vdt_database``), at its flows (see ``make_fldpln_flood_map``).  When ``S_Rast`` is
-    given, the stream cells' slopes are written into it, and their valley slopes into ``V_Rast``.  Returns the
-    event's number on ``fldpln.depths``."""
+def _cached_reads(config: Config) -> list[str]:
+    """The files ``config``'s run reads through ``_Shared``: a flood map's land cover and water mask, an FLDPLN flood
+    map's VDT database, and a kernel-weighted one's DEM and the VDT database or curve file of its stream cells."""
+    if not config.needs_flood_map:
+        return []
+    paths = []
+    if config.flood_waterlc_and_strm_cells or config.outvel:
+        paths.append(config.lu_raster_sameres)
+    if config.flood_bathy_mask:
+        paths.append(config.bathywatermask)
+    if config.mapper == FLDPLN:
+        paths.append(config.print_vdt_database)
+    elif config.mapper == KERNEL_WEIGHTED:
+        paths.append(config.dem_file)
+        if not config.uses_set_depth:
+            paths.append(config.print_vdt_database or config.print_curve_file)
+    return [path for path in paths if path]
+
+
+def _file_key(path: str | os.PathLike) -> str:
+    """A file's path as ``_Shared`` knows it: absolute, with its links resolved, so that a run that writes over a file
+    is seen to, however either names it."""
+    return os.path.realpath(path)
+
+
+def read_padded_dem(path: str | os.PathLike, nrows: int, ncols: int) -> np.ndarray:
+    """The ``nrows`` by ``ncols`` DEM at ``path`` as float32, padded by one cell of -9999, so that neighbour lookups
+    need no bounds checks."""
+    E = np.full((nrows + 2, ncols + 2), -9999.0, dtype=np.float32)
+    read_into(open_raster(path), E[1:-1, 1:-1])
+    return E
+
+
+def _kernel_simulation_inputs(config: Config, simulations: SimulatedFlows, vdt, E, RR, CC, ncols, dx, dy,
+                              COMID_Unique, quiet, T_Rast, W_Rast, S_Rast, V_Rast):
+    """What a stochastic kernel-weighted flood map spreads (``spread_simulations``): each stream cell's reach and
+    WSE in each simulation, simulations by stream cells, from its flows' rating curves, as
+    ``Calculate_Depth_TopWidth_TWMax_Velocity`` gives them a flow event's.  The stream cells' slopes are written
+    into ``S_Rast`` (and their valley slopes into ``V_Rast``) when given."""
+    n = len(simulations)
+    if vdt is not None:
+        # Every simulation's rating curves at once
+        vdt_simulations = simulate_vdt(vdt, simulations.reach_ids, simulations.flows, config.tw_multfact)
+        T, W, TW_m = stream_cell_simulations(vdt_simulations, T_Rast.cells, ncols, COMID_Unique,
+                                             config.topwidthplausiblelimit, simulations.flows,
+                                             simulations.reach_ids, quiet)
+        _write_vdt_slopes(vdt, vdt_simulations, S_Rast, V_Rast)
+        del vdt_simulations
+    else:
+        # A curve file's, a simulation at a time
+        T = np.empty((n, RR.size), dtype=np.float32)
+        W = np.empty((n, RR.size), dtype=np.float32)
+        TW_m = np.empty(n, dtype=np.float64)
+        for s in range(n):
+            T_Rast[:] = -1.0
+            W_Rast[:] = np.nan
+            # A reach's wide top width is warned of in the first simulation alone
+            (_, _, TW_m[s], T_Rast, W_Rast, S_Rast) = Calculate_Depth_TopWidth_TWMax_Velocity(
+                config, simulations.event(s), COMID_Unique, T_Rast, W_Rast, S_Rast, quiet or s > 0, V_Rast, vdt)
+            T[s] = _at_stream_cells(T_Rast, RR, CC)
+            W[s] = _at_stream_cells(W_Rast, RR, CC)
+
+    # Each stream cell's reach in each simulation takes the place of its top width
+    return simulation_reaches(RR, CC, T, W, E, TW_m, dx, dy), W
+
+
+def _write_vdt_slopes(vdt: pl.DataFrame, simulations, S_Rast, V_Rast):
+    """The VDT's slopes and valley slopes written into ``S_Rast`` and ``V_Rast`` (when given) at the rows any
+    simulation keeps (see ``VdtSimulations``), as each simulation, mapped as a flow event, writes its own."""
+    kept = simulations.kept.any(axis=1)
+    rows, cols, at = simulations.row[kept], simulations.col[kept], simulations.rows[kept]
+    if S_Rast is not None:
+        S_Rast[rows, cols] = vdt['Slope'].to_numpy()[at]
+    if V_Rast is not None:
+        V_Rast[rows, cols] = vdt['Valley_Slope'].to_numpy()[at]
+
+
+def _largest_flows(simulations: SimulatedFlows | None, flow_file: str, num_flows: int) -> dict:
+    """Each reach's largest flow over a run's simulations, or else over the flow file's first ``num_flows`` events,
+    read at once: a missing flow is 0 and a reach listed twice keeps its last row, as
+    ``FindFlowRateForEachCOMID_Ensemble`` reads them."""
+    if simulations is not None:
+        return dict(zip(simulations.reach_ids.tolist(), simulations.flows.max(axis=1).tolist()))
+
+    table = _scan_flows(flow_file)
+    names = table.collect_schema().names()
+    events = pl.col(names[1:num_flows + 1]).cast(pl.Float64).fill_nan(0.0).fill_null(0.0)
+    largest = table.select(pl.col(names[0]).alias('reach'), pl.max_horizontal(events).alias('flow')).collect()
+    return dict(zip(largest['reach'].to_list(), largest['flow'].to_list()))
+
+
+def _arc_velocity_cells(vdt: pl.DataFrame, flows: dict, nrows: int, ncols: int,
+                        one_based: bool) -> StreamCellValues:
+    """ARC's velocity at each of the VDT database's cells at its reach's flow (``arc_velocities``), on the grid
+    (rows and columns counted from 1 when ``one_based``); a cell listed twice keeps the larger."""
+    rows, cols, velocity = arc_velocities(vdt, flows)
+    rows, cols = rows.astype(np.int64) - one_based, cols.astype(np.int64) - one_based
+    inside = (rows >= 0) & (rows < nrows) & (cols >= 0) & (cols < ncols)
+    cells, at = np.unique(rows[inside] * ncols + cols[inside], return_inverse=True)
+    values = StreamCellValues(cells, ncols, np.nan)
+    np.fmax.at(values.values, at, velocity[inside].astype(np.float32))
+    return values
+
+
+def _fldpln_simulation_depths(config: Config, vdt: pl.DataFrame, simulations: SimulatedFlows, S_Rast, V_Rast,
+                              fldpln: _FldplnInputs) -> list[np.ndarray | None]:
+    """Each of a stochastic run's simulations' segment depths on the FLDPLN library (``segment_depths``), as
+    ``_fldpln_event_depths`` gives a flow event's.  The stream cells' slopes are written into ``S_Rast`` (and their
+    valley slopes into ``V_Rast``) when given."""
+    vdt_simulations = simulate_vdt(vdt, simulations.reach_ids, simulations.flows, config.tw_multfact,
+                                   with_top_width=False)
+    _write_vdt_slopes(vdt, vdt_simulations, S_Rast, V_Rast)
+    return simulation_segment_depths(vdt_simulations, vdt, fldpln.flow_dir, fldpln.stream_info, fldpln.sources)
+
+
+def _fldpln_event_depths(config: Config, vdt: pl.DataFrame, COMID_Unique_Flow, S_Rast, V_Rast,
+                         fldpln: _FldplnInputs) -> np.ndarray | None:
+    """One flow event's segment depths on the FLDPLN library (``segment_depths``), from the WSE of ``vdt``, the
+    run's VDT database (``read_vdt_database``), at its flows (see ``make_fldpln_flood_map``).  When ``S_Rast`` is
+    given, the stream cells' slopes are written into it, and their valley slopes into ``V_Rast``."""
     vdt_df = calculate_interpolated_vdt(
         vdt,
         COMID_Unique_Flow,
@@ -678,7 +888,16 @@ def _queue_fldpln_event(config: Config, vdt: pl.DataFrame, COMID_Unique_Flow, S_
     if V_Rast is not None:
         V_Rast[vdt_df['Row'].to_numpy(), vdt_df['Col'].to_numpy()] = vdt_df['Valley_Slope'].to_numpy()
 
-    dof = segment_depths(vdt_df, fldpln.flow_dir, fldpln.stream_info, fldpln.sources)
+    return segment_depths(vdt_df, fldpln.flow_dir, fldpln.stream_info, fldpln.sources)
+
+
+def _queue_fldpln_event(config: Config, vdt: pl.DataFrame, COMID_Unique_Flow, S_Rast, V_Rast,
+                        fldpln: _FldplnInputs) -> int:
+    """Queue one flow event on the FLDPLN library (``FloodDepths``): its segments' depths, from the WSE of ``vdt``,
+    the run's VDT database (``read_vdt_database``), at its flows (see ``make_fldpln_flood_map``).  When ``S_Rast`` is
+    given, the stream cells' slopes are written into it, and their valley slopes into ``V_Rast``.  Returns the
+    event's number on ``fldpln.depths``."""
+    dof = _fldpln_event_depths(config, vdt, COMID_Unique_Flow, S_Rast, V_Rast, fldpln)
     return fldpln.depths.add(dof, config.fldpln_min_flood_depth)
 
 
@@ -708,9 +927,11 @@ def _spread_flood_steps(
         num_flows: int | None = None,
         shared: _Shared | None = None):
     """``spread_flood``, as a generator: it stops once, with every flow event of an FLDPLN flood map queued on its
-    library (``_queue_fldpln_event``), and returns ``spread_flood``'s outputs.  The FLDPLN inputs are ``shared``'s,
-    when given (see ``Curve2Flood_Batch``)."""
+    library (``_queue_fldpln_event``), and returns ``spread_flood``'s outputs.  The FLDPLN inputs, and a
+    kernel-weighted flood map's stream cells and VDT database, are ``shared``'s, when given (see
+    ``Curve2Flood_Batch``)."""
     set_depth = config.uses_set_depth
+    kernel = config.mapper == KERNEL_WEIGHTED
     _check_dem_units(dem_projection)
 
     fldpln = None
@@ -736,8 +957,11 @@ def _spread_flood_steps(
         del ids
         S = S > 0
     else:
-        cells, stream_ids = _stream_cells(nrows, ncols, config.print_vdt_database or config.print_curve_file,
-                                          one_based)
+        table = config.print_vdt_database or config.print_curve_file
+        if kernel and shared is not None:
+            cells, stream_ids = shared.stream_cells(table, nrows, ncols, one_based)
+        else:
+            cells, stream_ids = _stream_cells(nrows, ncols, table, one_based)
         rows, cols = np.divmod(cells, ncols)
         S = np.zeros((nrows, ncols), dtype=np.bool_)
         S.reshape(-1)[cells] = True
@@ -754,6 +978,9 @@ def _spread_flood_steps(
 
     del stream_ids, rows, cols
 
+    # A stochastic run's simulations, each its flow event's flows perturbed (see curve2flood.stochastic), mapped as a
+    # deterministic run maps its events
+    simulations = None
     if set_depth:
         # Every stream cell gets the same depth, so there is a single event
         num_flows = 1
@@ -762,9 +989,18 @@ def _spread_flood_steps(
         LOG.info('Opening and Reading ' + config.comid_flow_file)
         if num_flows is None:
             num_flows = check_flow_file(config.comid_flow_file)
+        check_single_event(config, num_flows)
         _warn_reaches_without_flows(config.comid_flow_file, COMID_Unique)
+        if config.stochastic:
+            simulations = stochastic_flows(config)
+            num_flows = len(simulations)
 
-    LOG.info('Evaluating ' + str(num_flows) + ' Flow Events')
+    def event_flows(flow_event_num: int) -> dict:
+        if simulations is not None:
+            return simulations.event(flow_event_num)
+        return FindFlowRateForEachCOMID_Ensemble(config.comid_flow_file, flow_event_num)
+
+    LOG.info(f'Evaluating {num_flows} ' + ('Simulations' if simulations is not None else 'Flow Events'))
 
     # Create initial rasters once, outside the loop.  The kernel-weighted mapper reads them only at the stream
     # cells, and the FLDPLN mapper writes its slopes only at the VDT's cells, so they keep only those cells' values.
@@ -794,20 +1030,67 @@ def _spread_flood_steps(
             V_Rast = raster(np.nan)
             channel = channel_cells(config.print_vdt_database, nrows, ncols, dx, dy)
 
+    # The VDT database, read once for every event (and with ``shared``, for every run with it), not once for each:
+    # reading it took most of an FLDPLN event's time.  The kernel-weighted mapper reads it only without Set_Depth.
+    vdt = None
+    if (fldpln is not None or (kernel and not set_depth)) and config.print_vdt_database:
+        vdt = shared.vdt(config.print_vdt_database) if shared is not None else \
+            read_vdt_database(config.print_vdt_database)
+
+    # ARC's velocity at the stream cells, at their reaches' largest flows, which the velocity raster keeps to (see
+    # create_velocity): from the VDT database, whatever the mapper, and just its flow and velocity curves when the
+    # mapper hasn't read it
+    arc_velocity = None
+    if config.outvel and config.print_vdt_database and not set_depth:
+        curves = vdt if vdt is not None else _scan_table(config.print_vdt_database).select(
+            'COMID', 'Row', 'Col', cs.starts_with('q_'), cs.starts_with('v_')).collect()
+        arc_velocity = _arc_velocity_cells(curves, _largest_flows(simulations, config.comid_flow_file, num_flows),
+                                           nrows, ncols, one_based)
+        del curves
+
+    # A stochastic kernel-weighted or FLDPLN flood map maps its simulations together, rather than as events
+    together = simulations is not None and _MAP_SIMULATIONS_TOGETHER and config.mapper in (KERNEL_WEIGHTED, FLDPLN)
+
     # An FLDPLN flood map queues every event's depths on its library first, so that one pass of the library maps
     # many of them, of this run and of the others sharing it (see FloodDepths)
     events = []
-    if fldpln is not None:
-        # The VDT database, read once for every event (and with ``shared``, for every run with it), not once for
-        # each: reading it took most of an event's time.  It goes before the events are mapped.
-        vdt = shared.vdt(config.print_vdt_database) if shared is not None else \
-            read_vdt_database(config.print_vdt_database)
+    if fldpln is not None and together:
+        # Every simulation's segment depths, for one pass of the library that maps them all (simulation_flood_bits)
+        events = _fldpln_simulation_depths(config, vdt, simulations, S_Rast, V_Rast, fldpln)
+    elif fldpln is not None:
         for flow_event_num in range(num_flows):
             if not set_depth:
-                COMID_Unique_Flow = FindFlowRateForEachCOMID_Ensemble(config.comid_flow_file, flow_event_num)
+                COMID_Unique_Flow = event_flows(flow_event_num)
             events.append(_queue_fldpln_event(config, vdt, COMID_Unique_Flow, S_Rast, V_Rast, fldpln))
-        del vdt
+    if fldpln is not None:
+        # The VDT database goes before the events are mapped
+        vdt = None
     yield
+
+    if together:
+        if fldpln is not None:
+            bits, Depth_Max = simulation_flood_bits(
+                fldpln.library, fldpln.sources, events, (nrows, ncols), config.fldpln_min_flood_depth,
+                bool(config.outdep or config.outwse or config.outvel))
+            Slope_Max = None
+        else:
+            reaches, W = _kernel_simulation_inputs(config, simulations, vdt, E, RR, CC, ncols, dx, dy, COMID_Unique,
+                                                   quiet, T_Rast, W_Rast, S_Rast, V_Rast)
+            # The VDT database isn't read again: the simulations' stream cells are all the spreading needs
+            vdt = None
+            if shared is not None and config.print_vdt_database:
+                shared.release('vdt', config.print_vdt_database)
+            LOG.info('Creating Rough Flood Map Data...')
+            bits, Depth_Max, Slope_Max = spread_simulations(
+                RR, CC, reaches, W, _at_stream_cells(S_Rast, RR, CC), _at_stream_cells(V_Rast, RR, CC), channel, E,
+                nrows, ncols, WeightBox, TW_for_WeightBox_ElipseMask,
+                bool(config.outdep or config.outwse or config.outvel), flood_vdt_cells)
+            del reaches, W
+        del T_Rast, W_Rast, fldpln, vdt, events
+        counts = counts_of_patches_holding(bits, S)
+        del bits
+        return (percent_of_simulations(counts, num_flows), S, fill_below_dem, channel, S_Rast, V_Rast, Depth_Max,
+                Slope_Max, arc_velocity)
 
     # How many events flooded each cell: uint16 holds MAX_FLOW_EVENTS
     Flood_Ensemble = np.zeros((nrows, ncols), dtype=np.uint16 if num_flows > 1 else np.uint8)
@@ -827,12 +1110,13 @@ def _spread_flood_steps(
                 W_Rast[:] = np.nan
 
             if not set_depth:
-                COMID_Unique_Flow = FindFlowRateForEachCOMID_Ensemble(config.comid_flow_file, flow_event_num)
+                COMID_Unique_Flow = event_flows(flow_event_num)
+            # A stochastic run warns of a reach's wide top width in its first simulation alone
             Flood_array_this_flow, Depth_array, Slope_array = Curve2Flood(
                 config, E, B, RR, CC, nrows, ncols, dx, dy, COMID_Unique,
                 COMID_Unique_Flow, WeightBox, TW_for_WeightBox_ElipseMask,
-                quiet, flood_vdt_cells, T_Rast, W_Rast, S_Rast, None,
-                None, None, None, V_Rast, channel, None
+                quiet or (simulations is not None and flow_event_num > 0), flood_vdt_cells, T_Rast, W_Rast, S_Rast, None,
+                None, None, None, V_Rast, channel, None, vdt
                 )
         Flood_array_this_flow = remove_cells_not_connected(Flood_array_this_flow, S)
         Flood_Ensemble += Flood_array_this_flow
@@ -844,10 +1128,11 @@ def _spread_flood_steps(
     # clear some memory by deleting large arrays that are no longer needed
     del T_Rast
     del W_Rast
-    del fldpln
+    del fldpln, vdt
 
-    return (_percent_of_events(Flood_Ensemble, num_flows), S, fill_below_dem, channel, S_Rast, V_Rast, Depth_Max,
-            Slope_Max)
+    flood = (percent_of_simulations(Flood_Ensemble, num_flows) if simulations is not None else
+             _percent_of_events(Flood_Ensemble, num_flows))
+    return flood, S, fill_below_dem, channel, S_Rast, V_Rast, Depth_Max, Slope_Max, arc_velocity
 
 def _percent_of_events(counts: np.ndarray, num_flows: int) -> np.ndarray:
     """The percentage of the ``num_flows`` flow events that flooded each cell, from how many did (``counts``, uint8
@@ -919,14 +1204,18 @@ def Curve2Flood_Batch(input_files: list[str | os.PathLike | Config | dict],
                       flood_vdt_cells: bool = True,
                       bathymetry_creation_options: list[str] | None = None):
     """Run Curve2Flood on several inputs, as ``Curve2Flood_MainFunction`` runs each, but mapping the FLDPLN flood
-    maps of all of them that share a library together.
+    maps of all of them that share a library together, and reading the files the runs share once for all of them.
 
     Reading the library takes most of an FLDPLN flood map's time, and is
     the same for every flow event: so the library's stream pixels and fills
     are read once for all of them, and its depths once for as many of their
     events as ``_PASS_BYTES`` of rasters hold (see ``FloodDepths``), rather
-    than once for each run and each event.  The maps are the same as each
-    run's alone.  Every input is checked before any is run.
+    than once for each run and each event.  The kernel-weighted flood maps'
+    DEM, VDT database, stream cells and weight box, and every flood map's
+    land cover and water mask, are likewise read once for all the runs that
+    read them, and kept only until the last has (see ``_Shared``).  The maps
+    are the same as each run's alone.  Every input is checked before any is
+    run.
 
     Parameters
     ----------
@@ -952,6 +1241,7 @@ def Curve2Flood_Batch(input_files: list[str | os.PathLike | Config | dict],
         num_flows = None
         if config.needs_flood_map and not config.uses_set_depth:
             num_flows = check_flow_file(config.comid_flow_file)
+            check_single_event(config, num_flows)
         flows.append(num_flows)
 
     # The FLDPLN flood maps first queue every flow event, and then all of them are mapped; the others run whole,
@@ -959,23 +1249,25 @@ def Curve2Flood_Batch(input_files: list[str | os.PathLike | Config | dict],
     shared = _Shared(configs)
     queued = []
     for config, num_flows in zip(configs, flows):
-        steps = _run_steps(config, num_flows, quiet, flood_vdt_cells, bathymetry_creation_options,
-                           shared if _batched(config) else None)
+        steps = _run_steps(config, num_flows, quiet, flood_vdt_cells, bathymetry_creation_options, shared)
         if _batched(config):
             next(steps)
-            queued.append(steps)
+            queued.append((config, steps))
         else:
             _finish(steps)
+            shared.finished(config)
 
     shared.forget_vdts()
-    for steps in queued:
+    for config, steps in queued:
         _finish(steps)
+        shared.finished(config)
 
 
 def _run_steps(config: Config, num_flows: int | None, quiet: bool, flood_vdt_cells: bool,
                bathymetry_creation_options: list[str] | None, shared: _Shared | None):
     """A checked config's run (see ``Curve2Flood_MainFunction``), as a generator: it stops once, with every flow event
-    of an FLDPLN flood map queued on its library (see ``_spread_flood_steps``), and finishes the run when resumed."""
+    of an FLDPLN flood map queued on its library (see ``_spread_flood_steps``), and finishes the run when resumed.
+    What it reads that other runs of its batch may share comes from ``shared``, when given (see ``_Shared``)."""
     grid = run_grid(config)
     dem_geotransform, dem_projection = grid.geotransform, grid.projection
     nrows, ncols = grid.nrows, grid.ncols
@@ -983,14 +1275,14 @@ def _run_steps(config: Config, num_flows: int | None, quiet: bool, flood_vdt_cel
     yur = dem_geotransform[3]
 
     # Only the curve-based mappers need the whole DEM at once: the FLDPLN mapper's WSE raster and the bathymetry
-    # read it a strip of rows at a time
+    # read it a strip of rows at a time.  The kernel-weighted mapper's is shared, for the runs of a batch with it.
     bathymetry = config.makes_bathymetry
+    shared_kernel = config.needs_flood_map and config.mapper == KERNEL_WEIGHTED and shared is not None
     E = None
     if config.needs_flood_map and config.mapper != FLDPLN:
         LOG.info('Opening ' + config.dem_file)
-        # The DEM padded by one cell of -9999, so neighbour lookups need no bounds checks
-        E = np.full((nrows+2, ncols+2), -9999.0, dtype=np.float32)
-        read_into(open_raster(config.dem_file), E[1:-1, 1:-1])
+        E = (shared.dem(config.dem_file, nrows, ncols) if shared_kernel else
+             read_padded_dem(config.dem_file, nrows, ncols))
 
     # Cell size from the geotransform; the vector magnitudes also handle rotated grids. Python's hypot is the same on
     # every system; the C library's (np.hypot) isn't
@@ -1005,13 +1297,17 @@ def _run_steps(config: Config, num_flows: int | None, quiet: bool, flood_vdt_cel
     WeightBox = None
     if config.needs_flood_map and config.mapper == KERNEL_WEIGHTED:
         LOG.info('Creating the Weight Box')
-        WeightBox = create_weightbox(TW_for_WeightBox_ElipseMask, dx, dy)
+        WeightBox = (shared.weightbox(config.dem_file, TW_for_WeightBox_ElipseMask, dx, dy) if shared_kernel else
+                     create_weightbox(TW_for_WeightBox_ElipseMask, dx, dy))
 
     if config.needs_flood_map:
-        flood_ensemble, S, fill_below_dem, channel, S_Rast, V_Rast, Depth_Max, Slope_Max = yield from _spread_flood_steps(
+        (flood_ensemble, S, fill_below_dem, channel, S_Rast, V_Rast, Depth_Max, Slope_Max,
+         arc_velocity) = yield from _spread_flood_steps(
             config, E, nrows, ncols, WeightBox, TW_for_WeightBox_ElipseMask, dx, dy, dem_projection, quiet=quiet,
             flood_vdt_cells=flood_vdt_cells, num_flows=num_flows, shared=shared)
-        main_flood_ouputs(flood_ensemble, fill_below_dem, S, S_Rast, V_Rast, Depth_Max, Slope_Max, channel, config, E, nrows, ncols, dem_projection, dem_geotransform)
+        main_flood_ouputs(flood_ensemble, fill_below_dem, S, S_Rast, V_Rast, Depth_Max, Slope_Max, channel, config, E,
+                          nrows, ncols, dem_projection, dem_geotransform,
+                          read_raster=None if shared is None else shared.raster, arc_velocity=arc_velocity)
     else:
         yield
 

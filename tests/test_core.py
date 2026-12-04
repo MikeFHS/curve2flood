@@ -6,6 +6,7 @@ import sys
 
 import numpy as np
 import pandas as pd
+import polars as pl
 import pytest
 from osgeo import gdal, osr
 from scipy.ndimage import generate_binary_structure, label, uniform_filter
@@ -137,6 +138,54 @@ def test_top_width_at_baseflow():
     assert find(np.float32(4), flows, top_widths) == 7  # the first flow at or above the baseflow
     assert find(np.float32(5), flows, top_widths) == 7
     assert find(np.float32(20), flows, top_widths) == 9  # above every flow: the last
+
+
+@pytest.mark.parametrize("baseflow", [0.002, 1.25, 75.311, 8191.999, 12345.678, 250000.5])
+def test_top_width_at_baseflow_is_at_arc_s_flow_just_below_it(baseflow):
+    """ARC puts one of a cell's flows 0.001 m³/s below its baseflow, in the baseflow's place, but writes the baseflow
+    itself as QBaseflow: the top width at baseflow is that flow's, not the next one's (here, as in a ponded stretch,
+    a hundred times wider), with both rounded to 3 decimals and read as float32, however large."""
+    flows = np.array([round(baseflow / 2 - 0.001, 3), round(baseflow - 0.001, 3), round(baseflow * 2.7, 3)])
+    top_widths = np.array([7, 8, 826], np.float32)
+    find = rating_curves.Find_TopWidth_at_Baseflow_when_using_VDT
+    assert find(np.float32(baseflow), flows.astype(np.float32), top_widths) == 8
+    assert rating_curves.top_widths_at_baseflow(np.array([baseflow], np.float32), flows[None].astype(np.float32),
+                                                top_widths[None]).tolist() == [8]
+
+
+def test_top_width_at_baseflow_without_arc_s_flow_is_at_the_next_flow():
+    """A flow further below the baseflow than ARC's isn't the baseflow's, and a flow at it is."""
+    find = rating_curves.Find_TopWidth_at_Baseflow_when_using_VDT
+    top_widths = np.array([7, 8, 826], np.float32)
+    assert find(np.float32(1.25), np.array([1.0, 1.248, 3.4], np.float32), top_widths) == 826
+    assert find(np.float32(1.25), np.array([1.0, 1.25, 3.4], np.float32), top_widths) == 8
+    assert find(np.float32(1.25), np.array([1.0, 1.251, 3.4], np.float32), top_widths) == 8
+
+
+def _vdt_with_arc_s_baseflow_flow():
+    """Two cells whose baseflow, 1.25 m³/s, ARC's flow just below it stands for, 8 and 12 m wide, the next flow
+    flooding a ponded stretch 826 and 600 m wide."""
+    return pd.DataFrame({"COMID": 1, "Row": [0, 1], "Col": 0, "Elev": 100.0, "QBaseflow": 1.25, "Slope": 0.01,
+                         "q_1": 1.208, "q_2": 1.249, "q_3": 3.417, "t_1": [7.0, 11.0], "t_2": [8.0, 12.0],
+                         "t_3": [826.0, 600.0], "wse_1": 100.2, "wse_2": 100.21, "wse_3": 100.5, "v_1": 0.1,
+                         "v_2": 0.1, "v_3": 0.2})
+
+
+@pytest.mark.parametrize("suffix", [".parquet", ".csv"])
+def test_top_widths_are_held_at_the_baseflow_s_not_the_next_flow_s(tmp_path, suffix):
+    """Below its baseflow a cell's top width is its top width at baseflow, at ARC's flow just below the baseflow,
+    times TW_MultFact: 8 and 12 m, doubled, not the next flow's 826 and 600 m, from a VDT database in Parquet or CSV,
+    and for each simulation of a stochastic run alike."""
+    vdt = _vdt_with_arc_s_baseflow_flow()
+    path = tmp_path / f"vdt{suffix}"
+    vdt.to_parquet(path) if suffix == ".parquet" else vdt.to_csv(path, index=False)
+    out = core.calculate_interpolated_vdt(str(path), {1: 0.24}, 2.0).sort("Row")
+    assert out["TopWidth"].to_list() == pytest.approx([16.0, 24.0])
+
+    together = rating_curves.simulate_vdt(rating_curves.read_vdt_database(str(path)), np.array([1]),
+                                          np.array([[0.24, 1.0]]), 2.0)
+    assert together.top_width[:, 0].tolist() == out["TopWidth"].to_list()
+    assert together.top_width[:, 1].tolist() == pytest.approx([16.0, 24.0])
 
 
 def test_vdt_interpolate():
@@ -617,6 +666,20 @@ def test_the_channels_are_within_half_the_baseflow_top_width_of_a_stream_cell(tm
     assert {(int(r), int(c)) for r, c in zip(rows, cols)} == near | {(0, 12)}
 
 
+def test_the_channels_baseflow_top_width_is_at_arc_s_flow_just_below_the_baseflow(tmp_path):
+    """ARC's flow just below the baseflow, 14.999 m³/s for 15, stands for it: the reach's top width there, 40 m,
+    puts the cells within 20 m of its cells in the channel, not the next flow's 400 m."""
+    pd.DataFrame({"COMID": 1, "Row": 5, "Col": [4, 5, 6], "Elev": 100.0, "QBaseflow": 15.0, "Slope": 0.001,
+                  "q_1": 10.0, "q_2": 14.999, "q_3": 30.0, "t_1": 20.0, "t_2": 40.0,
+                  "t_3": 400.0}).to_parquet(tmp_path / "vdt.parquet")
+
+    channel = core.channel_cells(str(tmp_path / "vdt.parquet"), 11, 14, 10.0, 10.0)
+
+    rows, cols = np.nonzero(channel)
+    near = {(5 + dr, c + dc) for c in (4, 5, 6) for dr in range(-2, 3) for dc in range(-2, 3) if dr * dr + dc * dc <= 4}
+    assert {(int(r), int(c)) for r, c in zip(rows, cols)} == near
+
+
 def _velocity_inputs(tmp_path, n=0.05):
     """A land-cover raster of class 1 for a 21 x 20 grid, and Manning's n of ``n`` for it."""
     _write(tmp_path / "land.tif", np.ones((21, 20), np.uint8), gdal.GDT_Byte)
@@ -670,10 +733,11 @@ def test_the_rasters_written_a_strip_at_a_time_are_the_whole_s(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize("valley_slopes", [True, False])
-def test_the_kernel_s_velocity_takes_the_valley_s_slope_outside_the_channel(tmp_path, valley_slopes):
+def test_the_kernel_s_velocity_is_arc_s_in_the_channel_and_manning_s_outside(tmp_path, valley_slopes):
     """A stream along row 10 of a valley whose sides rise 0.5 m a 30 m cell, its water 1.5 m deep, so rows 8 to 12
-    flood: the baseflow top width, 70 m, makes rows 9 to 11 the channel, at the stream's slope (0.001), and rows 8
-    and 12 take the valley's (0.004). Without the VDT's Valley_Slope, every cell takes the stream's."""
+    flood: the baseflow top width, 70 m, makes rows 9 to 11 the channel, at ARC's velocity at 15 m³/s (1.5 m/s), and
+    rows 8 and 12 take Manning's at the valley's slope (0.004), under it. Without the VDT's Valley_Slope only the
+    stream cells are the channel, and the other cells take Manning's at the stream's slope (0.001)."""
     rows, _ = np.mgrid[0:21, 0:20]
     _write(tmp_path / "dem.tif", (100.0 + 0.5 * np.abs(rows - 10)).astype(np.float32), gdal.GDT_Float32)
     vdt = pd.DataFrame({"COMID": 1, "Row": 10, "Col": range(2, 18), "Elev": 100.0, "QBaseflow": 5.0, "Slope": 0.001,
@@ -689,26 +753,126 @@ def test_the_kernel_s_velocity_takes_the_valley_s_slope_outside_the_channel(tmp_
         "COMID_Flow_File": tmp_path / "flows.csv", "TW_MultFact": 1.0, "OutDEP": tmp_path / "depth.tif",
         "OutVEL": tmp_path / "velocity.tif", "Make_Output_GPKG": False, **_velocity_inputs(tmp_path)}, quiet=True)
 
-    slope = _slope_from_velocity(tmp_path)
+    velocity, slope = _read(tmp_path / "velocity.tif"), _slope_from_velocity(tmp_path)
     middle = slice(4, 16)  # clear of the stream's ends
     assert np.isfinite(slope[[8, 12], middle]).all() and np.isnan(slope[[7, 13], middle]).all()
-    np.testing.assert_allclose(slope[9:12, middle], 0.001, rtol=1e-3)
+    channel = [9, 10, 11] if valley_slopes else [10]
+    np.testing.assert_allclose(velocity[channel, middle], 1.5, rtol=1e-3)
+    outside = [8, 12] if valley_slopes else [8, 9, 11, 12]
     np.testing.assert_allclose(slope[[8, 12], middle], 0.004 if valley_slopes else 0.001, rtol=1e-3)
+    assert (velocity[outside, middle] < 1.5).all()
+    if not valley_slopes:
+        np.testing.assert_allclose(slope[[9, 11], middle], 0.001, rtol=1e-3)
+
+
+def _fldpln_velocity(tmp_path, vdt_columns=None):
+    """``_fldpln_depth``'s stream mapped with velocity, on land cover of n 0.05: the velocity raster."""
+    _write(tmp_path / "land.tif", np.ones((3, 5), np.uint8), gdal.GDT_Byte)
+    (tmp_path / "mannings.txt").write_text("LC_ID\tDescription\tManning_n\n1\tGrass\t0.05\n", encoding="utf-8")
+    _fldpln_depth(tmp_path, vdt_columns=vdt_columns, OutVEL=tmp_path / "velocity.tif",
+                  LU_Raster_SameRes=tmp_path / "land.tif", LU_Manning_n=tmp_path / "mannings.txt")
+    return _read(tmp_path / "velocity.tif")
 
 
 @pytest.mark.parametrize("valley_slopes", [True, False])
-def test_the_fldpln_velocity_takes_the_valley_s_slope_outside_the_channel(tmp_path, valley_slopes):
-    """_fldpln_depth's stream, whose baseflow top width (5 m) is under a cell: its own cells are the channel, at the
-    stream's slope (0.01), and the cell it floods above it takes the valley's (0.02)."""
-    _write(tmp_path / "land.tif", np.ones((3, 5), np.uint8), gdal.GDT_Byte)
-    (tmp_path / "mannings.txt").write_text("LC_ID\tDescription\tManning_n\n1\tGrass\t0.05\n", encoding="utf-8")
-    _fldpln_depth(tmp_path, vdt_columns={"Valley_Slope": 0.02} if valley_slopes else {},
-                  OutVEL=tmp_path / "velocity.tif", LU_Raster_SameRes=tmp_path / "land.tif",
-                  LU_Manning_n=tmp_path / "mannings.txt")
+def test_the_fldpln_velocity_is_arc_s_on_the_stream_and_manning_s_beside_it(tmp_path, valley_slopes):
+    """_fldpln_depth's stream, whose baseflow top width (5 m) is under a cell: its own cells are the channel, at ARC's
+    velocity at 15 m³/s (5.5 m/s, between its 5 and 6 m/s), and the cell it floods above it takes Manning's at the
+    valley's slope (0.02), or without valley slopes the stream's (0.01), under that."""
+    velocity = _fldpln_velocity(tmp_path, {"v_1": 5.0, "v_2": 6.0, **({"Valley_Slope": 0.02} if valley_slopes else {})})
 
-    slope = _slope_from_velocity(tmp_path)
-    np.testing.assert_allclose(slope[1], 0.01, rtol=1e-3)
-    assert slope[0, 0] == pytest.approx(0.02 if valley_slopes else 0.01, rel=1e-3)
+    np.testing.assert_allclose(velocity[1], 5.5, rtol=1e-3)
+    assert _slope_from_velocity(tmp_path)[0, 0] == pytest.approx(0.02 if valley_slopes else 0.01, rel=1e-3)
+    assert velocity[0, 0] < 5.5
+
+
+def test_the_stream_cells_take_arc_s_velocity_averaged_over_their_3x3_neighbourhood(tmp_path):
+    """ARC's velocity along _fldpln_depth's stream is 1, 1, 4, 1, 1 m/s: each stream cell takes the mean over the
+    flooded cells of its 3x3 neighbourhood, as the slopes are spread, the cell flooded above the first pixel (at 1 m/s,
+    its nearest stream cell's) among them: 1.75 m/s beside the fast cell, 2 m/s at it."""
+    fast = [1.0, 1.0, 4.0, 1.0, 1.0]
+    velocity = _fldpln_velocity(tmp_path, {"v_1": fast, "v_2": fast})
+
+    np.testing.assert_allclose(velocity[1], [1.0, 1.75, 2.0, 2.0, 1.0], rtol=1e-5)
+
+
+def test_each_reach_s_largest_flow_is_its_largest_over_the_events_read_one_at_a_time(tmp_path):
+    """_largest_flows reads every event at once as FindFlowRateForEachCOMID_Ensemble reads each: a missing flow is
+    0, and a reach listed twice keeps its last row."""
+    flows = tmp_path / "flows.csv"
+    flows.write_text("COMID,a,b,c\n1,5,,2\n2,1,3,nan\n1,4,6,1\n")
+    one_at_a_time = {}
+    for event in range(3):
+        for reach, flow in core.FindFlowRateForEachCOMID_Ensemble(str(flows), event).items():
+            one_at_a_time[reach] = max(flow, one_at_a_time.get(reach, flow))
+
+    assert core._largest_flows(None, str(flows), 3) == one_at_a_time == {1: 6.0, 2: 3.0}
+
+
+def test_keeping_to_arc_s_velocity_takes_it_in_the_channel_and_the_lower_elsewhere():
+    """_keep_to_arc is np.fmin of Manning's velocity and ARC's, with ARC's wherever it is finite on the stream cells
+    or the channel, NaN on either side included."""
+    rng = np.random.default_rng(0)
+    manning = rng.uniform(0, 3, (40, 50)).astype(np.float32)
+    arc = rng.uniform(0, 3, (40, 50)).astype(np.float32)
+    manning[rng.random(manning.shape) < 0.2] = np.nan
+    arc[rng.random(arc.shape) < 0.2] = np.nan
+    streams, channel = rng.random(arc.shape) < 0.1, rng.random(arc.shape) < 0.2
+
+    expected = np.fmin(manning, arc)
+    take = (streams | channel) & np.isfinite(arc)
+    expected[take] = arc[take]
+    kept = manning.copy()
+    outputs._keep_to_arc(kept, arc, streams, channel)
+    np.testing.assert_array_equal(kept, expected)
+
+
+def test_the_velocity_beside_the_stream_is_never_above_arc_s(tmp_path):
+    """At 15 m³/s ARC's velocity is 1.5 m/s, under Manning's 2.4 m/s at the cell the stream floods above it (1.3 m
+    deep, at a slope of 0.01 and n 0.05): that cell takes ARC's, as the stream cells do."""
+    velocity = _fldpln_velocity(tmp_path)
+
+    np.testing.assert_allclose(velocity[1], 1.5, rtol=1e-3)
+    assert velocity[0, 0] == pytest.approx(1.5, rel=1e-3)
+
+
+def test_where_arc_s_velocity_rounds_to_0_the_flood_beside_the_stream_stays_still(tmp_path):
+    """As in a lake, whose area dwarfs its flow: the stream cells take 0.01 m/s, and so does the cell the stream
+    floods above it, rather than Manning's 2.4 m/s."""
+    velocity = _fldpln_velocity(tmp_path, {"v_1": 0.0, "v_2": 0.0})
+
+    np.testing.assert_allclose(velocity[1], 0.01, rtol=1e-3)
+    assert velocity[0, 0] == pytest.approx(0.01, rel=1e-3)
+
+
+@pytest.mark.parametrize("mapper", ["Curve2Flood-Kernel Weighted", "Curve2Flood-Multi-Point Interpolation",
+                                    "Curve2Flood-FLDPLNpy"])
+def test_every_mapper_gives_the_stream_cells_arc_s_velocity(tmp_path, mapper):
+    """_valley's stream at 14 m³/s, where ARC's velocity is 1.4 m/s, mapped by each mapper: the stream cells take it,
+    and no flooded cell is faster. (The FLDPLN mapper maps _fldpln_depth's stream, at 15 m³/s, 1.5 m/s.)"""
+    if mapper == "Curve2Flood-FLDPLNpy":
+        velocity, stream, expected = _fldpln_velocity(tmp_path), (1, slice(None)), 1.5
+    else:
+        Curve2Flood_MainFunction(args={**_valley(tmp_path), "mapper": mapper, "OutVEL": tmp_path / "velocity.tif",
+                                       **_velocity_inputs(tmp_path)}, quiet=True)
+        velocity, stream, expected = _read(tmp_path / "velocity.tif"), (10, slice(2, 18)), 1.4
+
+    np.testing.assert_allclose(velocity[stream], expected, rtol=1e-3)
+    assert np.nanmax(velocity) == pytest.approx(expected, rel=1e-3)
+
+
+def test_arc_s_velocity_holds_at_the_ends_of_its_curve():
+    """ARC's two flows close about the baseflow, 1.039 and 1.07 m³/s at 1.87 and 0.11 m/s, would extrapolate to
+    58 m/s at 0.05 m³/s: the velocity holds at the first flow's below it, and at the last's above the last flow, and
+    is interpolated between."""
+    vdt = pl.DataFrame({"COMID": [1, 2, 3], "Row": [0, 1, 2], "Col": [5, 6, 7], "q_1": 1.039, "q_2": 1.07,
+                        "q_3": 3.0, "v_1": 1.87, "v_2": 0.11, "v_3": 0.8})
+
+    rows, cols, velocity = rating_curves.arc_velocities(vdt, {1: 0.05, 2: 2.035, 3: 10.0})
+
+    order = np.argsort(rows)
+    assert rows[order].tolist() == [0, 1, 2] and cols[order].tolist() == [5, 6, 7]
+    np.testing.assert_allclose(velocity[order], [1.87, 0.455, 0.8], rtol=1e-5)
 
 
 @pytest.mark.parametrize("use_banks, expected", [(False, [8, 10, 10, -120]), (True, [8, 10, 12, -120])])
@@ -820,6 +984,101 @@ def test_a_batch_maps_each_run_as_it_maps_alone_reading_the_library_once(tmp_pat
         together = gdal.Open(str(tmp_path / "together" / name)).ReadAsArray()
         assert np.array_equal(alone, together, equal_nan=True), name
     assert gdal.Open(str(tmp_path / "together" / "a_flood.tif")).ReadAsArray()[0, 0] == 33
+
+
+def _kernel_valley(folder):
+    """A stream along row 10 of a valley whose sides rise 0.5 m a 30 m cell (dem.tif), its VDT database, land cover
+    with water across row 14 and a water mask across row 6, for the kernel-weighted mapper; their settings."""
+    rows, _ = np.mgrid[0:21, 0:20]
+    _write(folder / "dem.tif", (100.0 + 0.5 * np.abs(rows - 10)).astype(np.float32), gdal.GDT_Float32)
+    pd.DataFrame({"COMID": 1, "Row": 10, "Col": range(2, 18), "Elev": 100.0, "QBaseflow": 5.0, "Slope": 0.001,
+                  "q_1": 10.0, "q_2": 20.0, "t_1": 70.0, "t_2": 200.0, "wse_1": 101.0, "wse_2": 102.0,
+                  "v_1": 1.0, "v_2": 2.0}).to_parquet(folder / "vdt.parquet")
+    land, mask = np.ones((21, 20), np.uint8), np.zeros((21, 20), np.uint8)
+    land[14], mask[6] = 80, 1
+    _write(folder / "water.tif", mask, gdal.GDT_Byte)
+    land_inputs = _velocity_inputs(folder)
+    _write(folder / "land.tif", land, gdal.GDT_Byte)
+    return {"DEM_File": folder / "dem.tif", "Print_VDT_Database": folder / "vdt.parquet", "Make_Output_GPKG": False,
+            "Flood_WaterLC_and_STRM_Cells": True, "LAND_WaterValue": 80, "Flood_Bathy_Mask": True,
+            "BathyWaterMask": folder / "water.tif", **land_inputs}
+
+
+def test_a_batch_of_kernel_maps_reads_what_they_share_once_and_maps_each_as_alone(tmp_path, monkeypatch):
+    """Three kernel-weighted runs of one valley, a flow file of three events and two of one, mapped together: each
+    run's rasters are what it maps alone, but the DEM, the VDT database, its stream cells, the land cover and the
+    water mask are read once for all of them.  Alone, each run reads each of them once, however many events it has.
+    The arrays read are shared read-only."""
+    inputs = _kernel_valley(tmp_path)
+    flows = {"a": {"q_a": [12.0], "q_b": [15.0], "q_c": [18.0]}, "b": {"q": [15.0]}, "c": {"q": [19.0]}}
+    for name, columns in flows.items():
+        pd.DataFrame({"COMID": [1], **columns}).to_csv(tmp_path / f"flows_{name}.csv", index=False)
+
+    def settings(name, folder):
+        folder.mkdir(exist_ok=True)
+        outputs = {"OutFLD": folder / f"{name}_flood.tif", "OutDEP": folder / f"{name}_depth.tif"}
+        if name == "b":
+            outputs.update(OutWSE=folder / f"{name}_wse.tif", OutVEL=folder / f"{name}_velocity.tif")
+        return {**inputs, "COMID_Flow_File": tmp_path / f"flows_{name}.csv", **outputs}
+
+    reads = []
+    for module, name in ((core, "read_padded_dem"), (core, "read_vdt_database"), (core, "_stream_cells"),
+                         (core, "Read_Raster_GDAL")):
+        def counted(*args, _read=getattr(module, name), _name=name, **kwargs):
+            reads.append(_name)
+            return _read(*args, **kwargs)
+        monkeypatch.setattr(module, name, counted)
+    every_input = ["Read_Raster_GDAL", "Read_Raster_GDAL", "_stream_cells", "read_padded_dem", "read_vdt_database"]
+
+    for name in flows:
+        Curve2Flood_MainFunction(args=settings(name, tmp_path / "alone"), quiet=True)
+    assert sorted(reads) == sorted(every_input * 3)
+    reads.clear()
+
+    spread = core.spread_stream_cells
+    dems = []
+    monkeypatch.setattr(core, "spread_stream_cells", lambda *args: (dems.append(args[5]), spread(*args))[1])
+    Curve2Flood_Batch([settings(name, tmp_path / "together") for name in flows], quiet=True)
+
+    assert sorted(reads) == sorted(every_input)
+    assert len(dems) == 5 and all(dem is dems[0] for dem in dems) and not dems[0].flags.writeable
+    names = sorted(path.name for path in (tmp_path / "alone").iterdir())
+    assert len(names) == 8 and names == sorted(path.name for path in (tmp_path / "together").iterdir())
+    for name in names:
+        alone = gdal.Open(str(tmp_path / "alone" / name)).ReadAsArray()
+        together = gdal.Open(str(tmp_path / "together" / name)).ReadAsArray()
+        assert np.array_equal(alone, together, equal_nan=True), name
+    flood = gdal.Open(str(tmp_path / "together" / "b_flood.tif")).ReadAsArray()
+    assert (flood[10] == 100).all() and (flood[14] == 100).all() and (flood[6] == 100).all()
+
+
+def test_a_batch_reads_a_shared_file_again_once_a_run_has_written_over_it(tmp_path, monkeypatch):
+    """A kernel-weighted run on a DEM, a run that burns ARC's bathymetry into that DEM's file, and another
+    kernel-weighted run on it, in one batch: the second reads the burned DEM, as it does alone after the first two,
+    and not the first's copy."""
+    inputs = _kernel_valley(tmp_path)
+    bathy = np.full((21, 20), np.nan, np.float32)
+    bathy[10, 2:18] = 98.0
+    _write(tmp_path / "bathy.tif", bathy, gdal.GDT_Float32)
+    _write(tmp_path / "burned.tif", gdal.Open(str(tmp_path / "dem.tif")).ReadAsArray(), gdal.GDT_Float32)
+    pd.DataFrame({"COMID": [1], "q": [15.0]}).to_csv(tmp_path / "flows.csv", index=False)
+
+    def kernel(name):
+        return {**inputs, "DEM_File": tmp_path / "burned.tif", "COMID_Flow_File": tmp_path / "flows.csv",
+                "OutDEP": tmp_path / f"{name}_depth.tif"}
+    burn = {"DEM_File": tmp_path / "dem.tif", "BATHY_Out_File": tmp_path / "bathy.tif",
+            "FSOutBATHY": tmp_path / "burned.tif", "Bathy_Use_Banks": True}
+
+    reads, read_padded_dem = [], core.read_padded_dem
+    monkeypatch.setattr(core, "read_padded_dem", lambda *args: (reads.append(1), read_padded_dem(*args))[1])
+    Curve2Flood_Batch([kernel("before"), burn, kernel("after")], quiet=True)
+    assert len(reads) == 2
+    Curve2Flood_MainFunction(args=kernel("alone"), quiet=True)
+
+    before, after, alone = (gdal.Open(str(tmp_path / f"{name}_depth.tif")).ReadAsArray()
+                            for name in ("before", "after", "alone"))
+    assert np.array_equal(after, alone, equal_nan=True)
+    assert after[10, 5] == pytest.approx(before[10, 5] + 2.0)
 
 
 def test_a_flow_file_has_at_most_655_events_and_no_negative_flow(tmp_path):

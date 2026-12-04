@@ -50,7 +50,8 @@ cell's values are:
 
 The top width is then raised to at least the top width at baseflow, and multiplied by `TW_MultFact` (for the
 kernel-weighted mapper; the multi-point mapper reads the rating curves at its own points, see
-[Multi-Point Interpolation Mapper](multi_point.md)). Within each
+[Multi-Point Interpolation Mapper](multi_point.md)). The top width at baseflow is read at the flow ARC writes just
+below `QBaseflow` in its place (up to 0.0015 m³/s below it), or else at the first flow at or above it. Within each
 reach, the cells below the 1st or above the 99th percentile of top width or velocity are left
 out as outliers.
 

@@ -41,7 +41,9 @@ def main_flood_ouputs(
         nrows: int,
         ncols: int,
         dem_projection: str,
-        dem_geotransform: tuple):
+        dem_geotransform: tuple,
+        read_raster=None,
+        arc_velocity=None):
     """Write the flood, depth, WSE and velocity rasters.
 
     ``Flood_Ensemble`` is the flood raster (uint8): 0 is dry, and 1-100 the
@@ -49,16 +51,21 @@ def main_flood_ouputs(
     it is returned with the water land cover, stream and water mask cells
     added as the settings ask.  ``E`` is the DEM padded by one cell; the
     FLDPLN mapper doesn't need it, and reads the DEM for ``OutWSE`` a strip
-    at a time when it is None.
+    at a time when it is None.  ``read_raster(path)`` gives the land cover
+    and the water mask, band 1 as ``Read_Raster_GDAL`` reads it, which are
+    only read: by default it reads them.  ``arc_velocity`` is ARC's velocity
+    at the stream cells (a ``StreamCellValues``, see ``arc_velocities``),
+    which the velocity raster keeps to, or None (see ``create_velocity``).
     """
     OutVEL = config.outvel
     Flood_WaterLC_and_STRM_Cells = config.flood_waterlc_and_strm_cells
     OutDEP = config.outdep
     OutWSE = config.outwse
     Flood_File = config.outfld
+    read_raster = read_raster or _band_1
 
     if Flood_WaterLC_and_STRM_Cells or OutVEL:
-        LC_array, _, _ = Read_Raster_GDAL(config.lu_raster_sameres)
+        LC_array = read_raster(config.lu_raster_sameres)
         _check_shape(LC_array, (nrows, ncols), "Land cover raster")
 
     if Flood_WaterLC_and_STRM_Cells:
@@ -67,7 +74,7 @@ def main_flood_ouputs(
 
     if config.flood_bathy_mask:
         LOG.info('Flooding the bathymetry water mask cells')
-        mask, _, _ = Read_Raster_GDAL(config.bathywatermask)
+        mask = read_raster(config.bathywatermask)
         _check_shape(mask, (nrows, ncols), "Bathymetry water mask")
         Flood_Ensemble = Flood_Bathy_Mask_in_Flood_Map(Flood_Ensemble, mask)
         del mask
@@ -118,11 +125,22 @@ def main_flood_ouputs(
             del valley
         Slope_Max = accumulate_positive_max(None, Slope_array, in_place=True)
         del Slope_array
-    del S_Rast, V_Rast, channel
+
+    # ARC's velocity spread as the FLDPLN mapper's slopes are, whatever the mapper: each flooded cell takes its nearest
+    # stream cell's, averaged over its 3x3 neighbourhood, the stream cells too
+    arc_spread = None
+    if OutVEL and arc_velocity is not None:
+        # At least 0.01 m/s: ARC's rounds to 0 where a cross section's area dwarfs its flow (a lake)
+        arc_spread = np.full((nrows, ncols), np.nan, dtype=np.float32)
+        arc_spread.reshape(-1)[arc_velocity.cells] = np.maximum(arc_velocity.values, np.float32(0.01))
+        spread_stream_slopes(arc_spread, Flood_Ensemble, in_place=True)
+
+    del S_Rast, V_Rast, arc_velocity
 
     if OutVEL:
         create_velocity(config, OutVEL, Depth_Array, LC_array, finish_positive_max(Slope_Max), dem_geotransform,
-                        dem_projection, ncols, nrows, Flood_Ensemble)
+                        dem_projection, ncols, nrows, Flood_Ensemble, arc_spread, S, channel)
+    del channel
 
     if config.gpkg_file:
         flood_gdf = Write_Output_Raster_As_GeoDataFrame(Flood_Ensemble, ncols, nrows, dem_geotransform, dem_projection, gdal.GDT_Byte)
@@ -131,6 +149,11 @@ def main_flood_ouputs(
 
     return Flood_Ensemble
 
+
+
+def _band_1(path: str) -> np.ndarray:
+    """Band 1 of a raster, as ``Read_Raster_GDAL`` reads it."""
+    return Read_Raster_GDAL(path)[0]
 
 
 def Flood_WaterLC_and_STRM_Cells_in_Flood_Map(Flood_Ensemble, S, LC_array, watervalue):
@@ -225,16 +248,20 @@ def water_surface(depth: np.ndarray, dem: np.ndarray, fill_below_dem: np.ndarray
 
 def create_velocity(config: Config, OutVEL, Depth_Array, LC_array, Slope_Array,
                            geotransform, projection, ncols, nrows,
-                           Flood_Ensemble):
-    """Write the velocity raster from Manning's equation, ``V = D^(2/3) S^(1/2) / n``.
+                           Flood_Ensemble, arc_velocity=None, streams=None, channel=None):
+    """Write the velocity raster from Manning's equation, ``V = D^(2/3) S^(1/2) / n``, kept to ARC's velocity.
 
     Each cell is treated as a wide rectangular channel: ``D`` is its flood
     depth, ``S`` the largest positive slope over the flow events
     (``Slope_Array``, NaN where there is none: the stream's, or outside the
     channels the valley's, see ``channel_cells``) and ``n`` comes from its
-    land cover.  Flooded cells without a value take their nearest neighbour's.
-    The velocity is worked out in ``Slope_Array`` (float32) itself, a strip
-    of rows at a time.
+    land cover.  ``arc_velocity`` (float32, NaN where there is none), when
+    given, is ARC's velocity spread from the stream cells: the ``streams``
+    cells and the ``channel`` (bool rasters; None, no channel) take it, and
+    the others Manning's velocity, but never more (see ``_keep_to_arc``).
+    Flooded cells without a value take their nearest neighbour's.  The
+    velocity is worked out in ``Slope_Array`` (float32) itself, a strip of
+    rows at a time.
     """
     lookup = _manning_lookup(config.lu_manning_n)
     unlisted = set()
@@ -245,6 +272,10 @@ def create_velocity(config: Config, OutVEL, Depth_Array, LC_array, Slope_Array,
         np.divide(1, strip, out=strip)
         strip *= Depth_Array[r0:r1] ** (2/3)
         strip *= Slope_Array[r0:r1] ** (1/2)
+        if arc_velocity is not None:
+            on_stream = np.asarray(streams[r0:r1], dtype=np.bool_)
+            _keep_to_arc(strip, arc_velocity[r0:r1], on_stream, on_stream if channel is None else channel[r0:r1])
+            
         VEL_Array[r0:r1] = strip
 
     _warn_unlisted_land_cover(unlisted, config.lu_manning_n)
@@ -255,6 +286,20 @@ def create_velocity(config: Config, OutVEL, Depth_Array, LC_array, Slope_Array,
     _write_strips(OutVEL, ncols, nrows, geotransform, projection, config.compression, np.nan,
                   lambda r0, r1: out_band_data[r0:r1])
 
+
+
+@njit(cache=True, parallel=True)
+def _keep_to_arc(velocity: np.ndarray, arc: np.ndarray, streams: np.ndarray, channel: np.ndarray):
+    """``velocity`` kept to ARC's (``arc``, NaN where there is none), in place: ARC's on the ``streams`` cells and the
+    ``channel``, and elsewhere the lower of the two, or the one there is (``np.fmin``)."""
+    for r in prange(velocity.shape[0]):
+        for c in range(velocity.shape[1]):
+            a = arc[r, c]
+            if np.isnan(a):
+                continue
+
+            if (np.isfinite(a) and (streams[r, c] or channel[r, c])) or not velocity[r, c] <= a:
+                velocity[r, c] = a
 
 
 def _write_strips(path: str, ncols: int, nrows: int, geotransform: tuple, projection: str, compression: str,

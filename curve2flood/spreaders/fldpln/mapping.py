@@ -8,7 +8,9 @@ import numpy as np
 import polars as pl
 import pyarrow as pa
 import pyarrow.parquet as pq
-from numba import njit
+from numba import njit, prange
+
+from curve2flood._memory import sparse_zeros
 
 from . import library_writer
 from .solvers import _next_downstream
@@ -304,6 +306,167 @@ class FloodDepths:
         self._first, self._best, self._left = event, best, sum(d is not None for d in dofs)
 
 
+def simulation_flood_bits(fldpln_library: pl.LazyFrame | str | os.PathLike, sources: LibrarySources,
+                          dofs: list[np.ndarray | None], shape: tuple[int, int], min_depth: float = 0.0,
+                          with_depth: bool = False) -> tuple[np.ndarray, np.ndarray | None]:
+    """Where each of several simulations of a flow event floods on a library, from one pass of it, without a depth
+    raster of any of them: the flood ``FloodDepths`` maps of each (``depth > 0``), to the last bit.
+
+    ``dofs`` are the simulations' segment depths (``segment_depths``: by key,
+    NaN, or None, where a key or none has one).  A cell floods in a
+    simulation where a row's head, ``DoF - DTF``, is above 0 and, with the
+    cell's fill added where above 0, at least ``min_depth``: the least such
+    head is the cell's own (``_least_heads``), and a row's simulations
+    that reach it are those whose depth for the row's key is at least the
+    least depth that gives it.  With each key's depths sorted, they are found
+    by bisection, and set as one mask of bits.
+
+    Returns ``(bits, depth)``: ``bits[:, :, s // 64]`` a uint64 raster with
+    bit ``s % 64`` set where simulation ``s`` floods; with ``with_depth``,
+    ``depth`` the largest depth over the simulations (float32, NaN where none
+    floods), which is the depth of the deepest simulation of each key (else
+    None).
+    """
+    nrows, ncols = shape
+    cells = nrows * ncols
+    n = len(dofs)
+    words = (n + 63) // 64
+    bits = sparse_zeros((nrows, ncols, words), np.uint64)
+    depth = np.full(cells, -np.inf, dtype=np.float32) if with_depth else np.empty(0, dtype=np.float32)
+    size = max((d.size for d in dofs if d is not None), default=0)
+    if size:
+        # Each key's depths, -inf for none, ascending, and the simulations they are
+        dof = np.full((size, n), -np.inf, dtype=np.float32)
+        for s, d in enumerate(dofs):
+            if d is not None:
+                dof[:d.size, s] = np.where(np.isnan(d), np.float32(-np.inf), d)
+
+        has = dof.max(axis=1) > -np.inf
+        key_index = np.full(size, -1, dtype=np.int32)
+        key_index[has] = np.arange(int(has.sum()), dtype=np.int32)
+        order = np.argsort(dof[has], axis=1, kind='stable').astype(np.int32)
+        values = np.take_along_axis(dof[has], order, axis=1)
+        del dof
+        codes, least = _least_heads(cells, sources, min_depth)
+        masks = np.empty((n + 1, words), dtype=np.uint64)
+        current = np.full(1, -1, dtype=np.int64)
+        flat = bits.reshape(cells, words)
+        for part in _library_parts(fldpln_library, [sources.key, 'FPP', 'DTF']):
+            dtf = part['DTF']
+            _simulation_bits(flat, depth, part[sources.key], part['FPP'], dtf, _scale(dtf), key_index, values,
+                             order, codes, least, masks, current)
+            
+    if not with_depth:
+        return bits, None
+    
+    _finish_depth(depth, sources, min_depth)
+    return bits, depth.reshape(shape)
+
+
+def _least_heads(cells: int, sources: LibrarySources, min_depth: float) -> tuple[np.ndarray, np.ndarray]:
+    """Each cell's least head (float32) that floods it, as ``_finish_depth`` floods it: above 0 and, with its fill
+    added where above 0 (in float32), at least ``min_depth``; +inf where its fill is NaN and nothing floods it.
+
+    Returns ``(codes, heads)``: cell ``p``'s is ``heads[codes[p]]``, ``codes``
+    uint16 (2 bytes a cell: a library's fills are centimetres, so few differ).
+    With more fills than that holds, ``codes`` is empty and ``heads`` has a
+    head for every cell.
+    """
+    md = np.float32(min_depth)
+    tiny = np.nextafter(np.float32(0.0), np.float32(1.0))
+    fill = sources.fill_values
+    unknown = np.isnan(fill)
+    values = np.unique(fill[~unknown])
+    heads = np.concatenate([[md if md > 0 else tiny], _least_over(values, md, tiny), [np.inf]]).astype(np.float32)
+    code = np.empty(fill.size, dtype=np.int64)
+    code[~unknown] = np.searchsorted(values, fill[~unknown]) + 1
+    code[unknown] = heads.size - 1
+    if heads.size > np.iinfo(np.uint16).max:
+        least = np.full(cells, heads[0], dtype=np.float32)
+        least[sources.fill_cells] = heads[code]
+        return np.empty(0, dtype=np.uint16), least
+    
+    codes = sparse_zeros(cells, np.uint16)
+    codes[sources.fill_cells] = code
+    return codes, heads
+
+
+def _least_over(fill: np.ndarray, md: np.float32, tiny: np.float32) -> np.ndarray:
+    """The least float32 head above 0 that, with each of these fills (float32, above 0) added, is at least ``md``."""
+    head = np.full(fill.size, tiny, dtype=np.float32)
+    if md <= 0:
+        return head
+
+    def floods(h):
+        return (h + fill) >= md
+    
+    # About md - fill, then a float32 at a time up to the least that floods, and down while one below does
+    head = np.maximum(md - fill, tiny)
+    short = ~floods(head)
+    while short.any():
+        head[short] = np.nextafter(head[short], np.float32(np.inf))
+        short = ~floods(head)
+
+    lower = np.nextafter(head, np.float32(0.0))
+    over = (lower > 0) & floods(lower)
+    while over.any():
+        head[over] = lower[over]
+        lower = np.nextafter(head, np.float32(0.0))
+        over = (lower > 0) & floods(lower)
+
+    return head
+
+
+@njit(cache=True, nogil=True)
+def _simulation_bits(bits, depth, key, fpp, dtf, scale, key_index, values, order, codes, least, masks, current):
+    """``simulation_flood_bits`` of one part of the library's rows: each row's simulations that flood its cell
+    ``p``, those of its key whose head ``values[k, j] - DTF`` is at least the cell's least (``least[codes[p]]``, or
+    ``least[p]`` without codes; see ``_least_heads``), set in ``bits`` (cells by words), and ``depth[p]`` (unless
+    empty) raised to the deepest of its heads above 0 (as ``_deepest_heads``).  ``masks`` holds the bits of each key's ``order[k, j:]`` for the key ``current[0]``, and is made again when the
+    key changes."""
+    words = bits.shape[1]
+    n = values.shape[1]
+    keys = key_index.size
+    with_depth = depth.size > 0
+    for i in range(key.size):
+        kk = key[i]
+        if kk < 0 or kk >= keys:
+            continue
+        k = key_index[kk]
+        if k < 0:
+            continue
+
+        drop = np.float32(dtf[i] / scale)
+        p = fpp[i]
+        top = values[k, n - 1] - drop
+        if with_depth and top > 0 and top > depth[p]:
+            depth[p] = top
+        need = least[codes[p]] if codes.size else least[p]
+        if not top >= need:
+            continue
+
+        if k != current[0]:
+            masks[n, :] = 0
+            for j in range(n - 1, -1, -1):
+                masks[j, :] = masks[j + 1, :]
+                s = order[k, j]
+                masks[j, s >> 6] |= np.uint64(1) << np.uint64(s & 63)
+            current[0] = k
+
+        # The first of the key's simulations, ascending, whose head reaches it
+        lo = 0
+        hi = n - 1
+        while lo < hi:
+            mid = (lo + hi) >> 1
+            if values[k, mid] - drop >= need:
+                hi = mid
+            else:
+                lo = mid + 1
+
+        for w in range(words):
+            bits[p, w] |= masks[lo, w]
+
+
 def make_fldpln_flood_map(
         vdt_df: pl.DataFrame,
         fdr: np.ndarray,
@@ -470,6 +633,237 @@ def segment_depths(vdt_df: pl.DataFrame, fdr: np.ndarray, stream_info_df: pl.Dat
     dof = np.full(int(segments[valid].max()) + 1, np.nan, dtype=np.float32)
     dof[segments[valid]] = depths[valid]
     return dof
+
+
+def simulation_segment_depths(simulations, vdt_df: pl.DataFrame, fdr: np.ndarray,
+                              stream_info_df: pl.DataFrame | pd.DataFrame,
+                              sources: LibrarySources) -> list[np.ndarray | None]:
+    """``segment_depths`` of each simulation of a flow event, ``simulations`` (a ``VdtSimulations`` of
+    ``vdt_df``), to the last bit, but the reaches walked and the library's pixels joined once for all those that
+    share them.
+
+    Each simulation's reaches are walked in the order ``segment_depths``
+    walks them (the order of a Python set of their ids), so simulations with
+    the same reaches share one walk.  Where a walk can't be shared exactly
+    (a library keyed by ``FSP``, a VDT listing a pixel twice, or two of a
+    segment's pixels at the same place along their reaches, whose order
+    ``segment_depths`` leaves to its sort), the simulation's table is mapped
+    by ``segment_depths`` itself.
+    """
+    n = simulations.simulations
+    if sources.pixels.is_empty():
+        return [None] * n
+    
+    ncols = fdr.shape[1]
+    flat = simulations.row * ncols + simulations.col
+    shareable = sources.key == 'segment' and np.unique(flat).size == flat.size
+
+    if not shareable:
+        return [segment_depths(simulations.table(vdt_df, s), fdr, stream_info_df, sources) for s in range(n)]
+
+    # The simulations of each order of reaches (the order segment_depths walks them in), walked once for all
+    by_order = {}
+    for s, order in enumerate(_reach_orders(simulations)):
+        by_order.setdefault(tuple(order), []).append(s)
+    dofs = [None] * n
+    for order, members in by_order.items():
+        walk = _SharedWalk.of(list(order), simulations, vdt_df, flat, fdr, stream_info_df, sources)
+        if walk is None:
+            for s in members:
+                dofs[s] = segment_depths(simulations.table(vdt_df, s), fdr, stream_info_df, sources)
+            continue
+        for s, dof in zip(members, walk.depths(simulations, np.array(members, dtype=np.int64))):
+            dofs[s] = dof
+
+    return dofs
+
+
+def _reach_orders(simulations) -> list[list[int]]:
+    """Each simulation's reach ids in the order ``segment_depths`` walks them: ``list(set(ids))`` of its table's
+    ids in their order, which is the set of each id's first row in turn (another of an id's rows changes no set)."""
+    first = _first_kept(simulations.order, simulations.starts, simulations.kept)
+    orders = []
+    for s in range(simulations.simulations):
+        present = np.flatnonzero(first[:, s] >= 0)
+        ids = simulations.reaches[present[np.argsort(first[present, s], kind='stable')]]
+        orders.append(list(set(ids.tolist())))
+
+    return orders
+
+
+@njit(cache=True, parallel=True)
+def _first_kept(order, starts, kept):
+    """Each group's (rows ``order[starts[g]:starts[g + 1]]``) first row kept in each simulation, -1 for none."""
+    sims = kept.shape[1]
+    first = np.full((starts.size - 1, sims), -1, dtype=np.int64)
+    for g in prange(starts.size - 1):
+        for k in range(starts[g], starts[g + 1]):
+            r = order[k]
+            for s in range(sims):
+                if kept[r, s] and (first[g, s] < 0 or r < first[g, s]):
+                    first[g, s] = r
+
+    return first
+
+
+@dataclass
+class _SharedWalk:
+    """The reaches of ``segment_depths`` walked once for every simulation with the same reaches (see
+    ``simulation_segment_depths``): the library's pixels joined to them and sorted, a segment's at
+    ``starts[k]:starts[k + 1]``, each with its place along its reach, its unique pixel ``unique_of`` among
+    ``pixel_of`` (the walk's pixels), and each walk pixel's VDT row (``row_of``, -1 for none), elevation and
+    fill."""
+    pixel_unique: np.ndarray
+    row_of: np.ndarray
+    ground: np.ndarray
+    unique_of: np.ndarray
+    position: np.ndarray
+    starts: np.ndarray
+    segments: np.ndarray
+    n_unique: int
+
+    @classmethod
+    def of(cls, stream_ids, simulations, vdt_df, flat, fdr, stream_info_df, sources) -> _SharedWalk | None:
+        nrows, ncols = fdr.shape
+        row_of_id = {stream_id: i for i, stream_id in enumerate(stream_info_df['stream_id'].to_numpy().tolist())}
+        for stream_id in stream_ids:
+            if stream_id not in row_of_id:
+                raise ValueError(f"Stream ID {stream_id} not found in stream_info_df.")
+        rows = np.array([row_of_id[i] for i in stream_ids], dtype=np.int64)
+        starts = stream_info_df['start_pixel'].to_numpy().astype(np.int64)[rows]
+        lengths = stream_info_df['length'].to_numpy().astype(np.int64)[rows]
+        pixels, offsets = _walk_reaches(starts, lengths, fdr.ravel(), nrows, ncols)
+
+        # Each walk pixel's VDT row (one at most: see simulation_segment_depths), elevation and own cell's fill
+        by_pixel = np.argsort(flat, kind='stable')
+        at = np.minimum(np.searchsorted(flat[by_pixel], pixels), max(flat.size - 1, 0))
+        row_of = np.where(flat[by_pixel][at] == pixels, by_pixel[at], -1) if flat.size else \
+            np.full(pixels.size, -1, dtype=np.int64)
+        elevation = np.full(pixels.size, np.nan)
+        on_vdt = row_of >= 0
+        elevation[on_vdt] = vdt_df['Elev'].to_numpy()[simulations.rows[row_of[on_vdt]]]
+        fill = np.full(pixels.size, np.nan)
+        if sources.own_fsp.size:
+            own = np.minimum(np.searchsorted(sources.own_fsp, pixels), sources.own_fsp.size - 1)
+            has_fill = sources.own_fsp[own] == pixels
+            fill[has_fill] = sources.own_fill[own[has_fill]]
+
+        # As segment_depths joins and sorts them
+        unique_pixels, unique_of_pixel = np.unique(pixels.astype(np.int32), return_inverse=True)
+        sizes = np.diff(offsets)
+        place = pl.DataFrame({'FSP': pixels, 'position': np.arange(pixels.size) - np.repeat(offsets[:-1], sizes)},
+                             schema={'FSP': pl.Int32, 'position': pl.Int32}
+                             ).unique('FSP', keep='first', maintain_order=True)
+        unique = pl.DataFrame({'FSP': unique_pixels, 'unique': np.arange(unique_pixels.size)},
+                              schema={'FSP': pl.Int32, 'unique': pl.Int64})
+        library_pixels = (sources.pixels.join(unique, on='FSP', how='inner').join(place, on='FSP', how='inner')
+                          .sort(['segment', 'position']))
+        if library_pixels.is_empty():
+            return cls(np.empty(0, np.int64), row_of, elevation + fill, unique_of_pixel, np.empty(0, np.int32),
+                       np.zeros(1, np.int64), np.empty(0, np.int64), unique_pixels.size)
+        
+        segment = library_pixels['segment'].to_numpy()
+        position = library_pixels['position'].to_numpy()
+        if ((np.diff(segment) == 0) & (np.diff(position) == 0)).any():
+            return None  # Tied places, which segment_depths' sort may order either way
+        
+        group_starts = np.flatnonzero(np.r_[True, segment[1:] != segment[:-1]])
+        return cls(library_pixels['unique'].to_numpy(), row_of, elevation + fill, unique_of_pixel, position,
+                   np.append(group_starts, segment.size).astype(np.int64), segment[group_starts], unique_pixels.size)
+
+    def depths(self, simulations, members: np.ndarray) -> list[np.ndarray | None]:
+        """The ``segment_depths`` of simulations ``members``, each walking these reaches."""
+        valid = self.segments >= 0
+        if self.segments.size == 0 or not valid.any():
+            return [None] * members.size
+        
+        medians, measured = _walk_medians(self.row_of, self.ground, simulations.kept, simulations.wse, members,
+                                          self.unique_of, self.n_unique, self.pixel_unique, self.starts,
+                                          self.position)
+        size = int(self.segments[valid].max()) + 1
+        dofs = []
+        for k in range(members.size):
+            if not measured[k]:
+                dofs.append(None)
+                continue
+
+            dof = np.full(size, np.nan, dtype=np.float32)
+            dof[self.segments[valid]] = medians[valid, k].astype(np.float32)
+            dofs.append(dof)
+
+        return dofs
+
+
+@njit(cache=True, parallel=True)
+def _walk_medians(row_of, ground, kept, wse, members, unique_of, n_unique, pixel_unique, starts, position):
+    """``segment_depths``' steps 1 and 2 for each simulation of ``members`` on a shared walk (``_SharedWalk``): each
+    walk pixel's stage, float32 ``WSE - ground`` where its VDT row (``row_of``) is kept, NaN elsewhere; a pixel's
+    deepest (it may be on two reaches), and each segment's median (``_segment_medians``).  Returns the medians,
+    segments by members, and whether each member measured any pixel (else it has no depths)."""
+    medians = np.empty((starts.size - 1, members.size))
+    measured = np.zeros(members.size, dtype=np.bool_)
+    for k in prange(members.size):
+        s = members[k]
+        stage = np.full(n_unique, np.nan, dtype=np.float32)
+        for i in range(row_of.size):
+            r = row_of[i]
+            if r < 0 or not kept[r, s]:
+                continue
+
+            value = np.float32(np.float64(wse[r, s]) - ground[i])
+            if np.isnan(value):
+                continue
+
+            measured[k] = True
+            u = unique_of[i]
+            if np.isnan(stage[u]) or value > stage[u]:
+                stage[u] = value
+
+        medians[:, k] = _segment_medians(starts, position, stage[pixel_unique])
+
+    return medians, measured
+
+
+@njit(cache=True)
+def _segment_medians(starts, position, dof):
+    """Each segment's depth, ``segment_depths``' step 2: its pixels' (``starts[k]`` to ``starts[k + 1]``, sorted by
+    ``position``) stages ``dof`` (NaN where unmeasured) with the unmeasured ones interpolated between the
+    segment's measured pixels (``_interpolate_within_segments``), and their median (``_median_by_group``)."""
+    medians = np.empty(starts.size - 1)
+    for k in range(starts.size - 1):
+        first, end = starts[k], starts[k + 1]
+        stages = np.empty(end - first)
+        before = -1
+        for i in range(first, end):
+            if not np.isnan(dof[i]):
+                before = i
+            stages[i - first] = before
+
+        after = -1
+        for i in range(end - 1, first - 1, -1):
+            if not np.isnan(dof[i]):
+                after = i
+                stages[i - first] = np.float64(dof[i])
+                continue
+
+            b = int(stages[i - first])
+            if b < 0 and after < 0:
+                stages[i - first] = np.nan
+                continue
+
+            if b < 0:
+                b = after
+
+            a = after if after >= 0 else b
+            span = np.float64(position[a] - position[b])
+            t = (position[i] - position[b]) / span if span > 0 else 0.0
+            low = np.float64(dof[b])
+            stages[i - first] = low + t * (np.float64(dof[a]) - low)
+
+        ranked = np.sort(stages)
+        medians[k] = ranked[(ranked.size - 1) // 2]
+        
+    return medians
 
 
 def _median_by_group(group: np.ndarray, value: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
