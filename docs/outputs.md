@@ -52,9 +52,9 @@ events. A flooded cell with no velocity takes the nearest flooded cell's, or 0.0
 
 With the VDT database, whatever the mapper, the velocity keeps to ARC's: each stream cell's `v_*` curve (the cross
 section's discharge over its area) at its reach's largest flow, held at the curve's ends rather than extrapolated, and
-at least 0.01 m/s. Each flooded cell gets its nearest stream cell's, spread as the FLDPLN mapper spreads the slopes.
-The stream cells, and the channels when there are valley slopes (below), take it as it is; the other cells take
-Manning's velocity, but never more. ARC's is the cross section's mean, so in a flood over the banks the
+at least 0.01 m/s. It is spread as the FLDPLN mapper spreads the slopes: each flooded cell, the stream cells too,
+takes the mean over the 3 x 3 cells around it. The stream cells, and the channels when there are valley slopes
+(below), take it as it is; the other cells take Manning's velocity, but never more. ARC's is the cross section's mean, so in a flood over the banks the
 channel's velocity runs low.
 
 Over the floodplain of a meandering river the water doesn't follow the channel: it runs straight down the valley, at

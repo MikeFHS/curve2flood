@@ -126,18 +126,14 @@ def main_flood_ouputs(
         Slope_Max = accumulate_positive_max(None, Slope_array, in_place=True)
         del Slope_array
 
-    # ARC's velocity at each flooded cell's nearest stream cell, spread as the FLDPLN mapper's slopes are, whatever
-    # the mapper, but the stream cells' own at the stream cells
+    # ARC's velocity spread as the FLDPLN mapper's slopes are, whatever the mapper: each flooded cell takes its nearest
+    # stream cell's, averaged over its 3x3 neighbourhood, the stream cells too
     arc_spread = None
     if OutVEL and arc_velocity is not None:
         # At least 0.01 m/s: ARC's rounds to 0 where a cross section's area dwarfs its flow (a lake)
-        own = np.maximum(arc_velocity.values, np.float32(0.01))
         arc_spread = np.full((nrows, ncols), np.nan, dtype=np.float32)
-        arc_spread.reshape(-1)[arc_velocity.cells] = own
+        arc_spread.reshape(-1)[arc_velocity.cells] = np.maximum(arc_velocity.values, np.float32(0.01))
         spread_stream_slopes(arc_spread, Flood_Ensemble, in_place=True)
-        kept = np.isfinite(own)
-        arc_spread.reshape(-1)[arc_velocity.cells[kept]] = own[kept]
-        del own, kept
 
     del S_Rast, V_Rast, arc_velocity
 

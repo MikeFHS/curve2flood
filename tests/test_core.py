@@ -786,6 +786,16 @@ def test_the_fldpln_velocity_is_arc_s_on_the_stream_and_manning_s_beside_it(tmp_
     assert velocity[0, 0] < 5.5
 
 
+def test_the_stream_cells_take_arc_s_velocity_averaged_over_their_3x3_neighbourhood(tmp_path):
+    """ARC's velocity along _fldpln_depth's stream is 1, 1, 4, 1, 1 m/s: each stream cell takes the mean over the
+    flooded cells of its 3x3 neighbourhood, as the slopes are spread, the cell flooded above the first pixel (at 1 m/s,
+    its nearest stream cell's) among them: 1.75 m/s beside the fast cell, 2 m/s at it."""
+    fast = [1.0, 1.0, 4.0, 1.0, 1.0]
+    velocity = _fldpln_velocity(tmp_path, {"v_1": fast, "v_2": fast})
+
+    np.testing.assert_allclose(velocity[1], [1.0, 1.75, 2.0, 2.0, 1.0], rtol=1e-5)
+
+
 def test_each_reach_s_largest_flow_is_its_largest_over_the_events_read_one_at_a_time(tmp_path):
     """_largest_flows reads every event at once as FindFlowRateForEachCOMID_Ensemble reads each: a missing flow is
     0, and a reach listed twice keeps its last row."""
