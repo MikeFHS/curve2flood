@@ -612,7 +612,8 @@ def spread_flood(
     """Map every flow event and write the flood, depth, WSE and velocity rasters.
 
     Returns the flood raster: 0 is dry, and 1-100 the percentage of flow events
-    that flooded the cell, rounded down (100 with a single event).  ``E`` is
+    that flooded the cell, rounded down (100 with a single event), in patches
+    that each touch a stream cell (see ``remove_cells_not_connected``).  ``E`` is
     the DEM padded by one cell; the FLDPLN mapper doesn't need it, and reads
     the DEM for ``OutWSE`` a strip at a time when it is None.  ``num_flows``
     is the flow file's number of events, counted when None.
@@ -1132,6 +1133,9 @@ def _spread_flood_steps(
 
     flood = (percent_of_simulations(Flood_Ensemble, num_flows) if simulations is not None else
              _percent_of_events(Flood_Ensemble, num_flows))
+    if simulations is None and num_flows > 100:
+        # Rounded down to 0, a cell flooded in too few of the events drops out, and may part a patch from its stream
+        flood = remove_cells_not_connected(flood, S)
     return flood, S, fill_below_dem, channel, S_Rast, V_Rast, Depth_Max, Slope_Max, arc_velocity
 
 def _percent_of_events(counts: np.ndarray, num_flows: int) -> np.ndarray:
@@ -1307,7 +1311,8 @@ def _run_steps(config: Config, num_flows: int | None, quiet: bool, flood_vdt_cel
             flood_vdt_cells=flood_vdt_cells, num_flows=num_flows, shared=shared)
         main_flood_ouputs(flood_ensemble, fill_below_dem, S, S_Rast, V_Rast, Depth_Max, Slope_Max, channel, config, E,
                           nrows, ncols, dem_projection, dem_geotransform,
-                          read_raster=None if shared is None else shared.raster, arc_velocity=arc_velocity)
+                          read_raster=None if shared is None else shared.raster, arc_velocity=arc_velocity,
+                          connected=True)
     else:
         yield
 
