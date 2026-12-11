@@ -943,6 +943,48 @@ def test_each_cell_floods_in_the_percentage_of_the_events_that_flood_it(tmp_path
     assert gdal.Open(str(tmp_path / "depth.tif")).ReadAsArray()[0, 0] == pytest.approx(1.3)
 
 
+def test_the_flood_s_patches_are_traced_again_only_where_cells_are_added(tmp_path, monkeypatch):
+    """Each event's flood keeps only its patches that touch a stream, and so their sum has no others: the patches are
+    traced once an event, and once more only when the water mask's cells are added to the flood."""
+    _fldpln_depth(tmp_path)
+    pd.DataFrame({"COMID": [1], "q_a": [15.0], "q_b": [1.5], "q_c": [1.5]}).to_parquet(tmp_path / "flows.pq")
+    mask = np.zeros((3, 5), np.uint8)
+    mask[2, 4] = 1
+    _write(tmp_path / "mask.tif", mask, gdal.GDT_Byte)
+    traced, patches_holding = [], outputs.patches_holding
+    monkeypatch.setattr(outputs, "patches_holding", lambda *args: (traced.append(1), patches_holding(*args))[1])
+    _rerun_fldpln(tmp_path, OutFLD=tmp_path / "flood.tif")
+    assert len(traced) == 3
+    traced.clear()
+    _rerun_fldpln(tmp_path, OutFLD=tmp_path / "masked.tif", Flood_Bathy_Mask=True, BathyWaterMask=tmp_path / "mask.tif")
+    assert len(traced) == 4
+
+
+def test_a_cell_the_rounding_down_leaves_apart_from_the_streams_is_dry(tmp_path):
+    """Two one-pixel reaches at the bottom corners of a 3x5 grid, and 101 events: in the first, the west reach floods
+    the cell up and in from it and the top middle cell; in the second, the east reach floods its own such cell and
+    the top middle cell; in all, the reaches' own cells flood.  The top middle cell floods in 2 of the 101 events,
+    1% rounded down, but each cell that joined it to a stream in 1, 0%: it is left apart, and dry."""
+    _write(tmp_path / "dem.tif", np.full((3, 5), 100.0, np.float32), gdal.GDT_Float32)
+    _write(tmp_path / "flowdir.tif", np.zeros((3, 5), np.uint8), gdal.GDT_Byte)
+    pd.DataFrame({"COMID": [1, 2], "Row": 2, "Col": [0, 4], "Elev": 100.0, "QBaseflow": 0.0, "Slope": 0.01,
+                  "q_1": 10.0, "q_2": 20.0, "t_1": 5.0, "t_2": 10.0, "wse_1": 101.0, "wse_2": 102.0,
+                  "v_1": 1.0, "v_2": 2.0}).to_parquet(tmp_path / "vdt.pq")
+    flows = {f"q_{event}": [1.5, 1.5] for event in range(101)}
+    flows["q_0"], flows["q_1"] = [15.0, 1.5], [1.5, 15.0]
+    pd.DataFrame({"COMID": [1, 2], **flows}).to_parquet(tmp_path / "flows.pq")
+    pd.DataFrame({"start_pixel": [10, 14], "end_pixel": [10, 14], "length": [1, 1], "stream_id": [1, 2]}).to_parquet(
+        tmp_path / "stream_info.pq")
+    # Each reach's own pixel floods at 1.5 m3/s (0.15 m over its DTF of 0.1 m), and the other cells at 15 m3/s
+    fldpln.library.save_library({"FSP": np.array([10, 10, 10, 14, 14, 14], np.int32),
+                                 "FPP": np.array([10, 6, 2, 14, 8, 2], np.int32),
+                                 "DTF": np.array([0.1, 0.2, 0.3] * 2, np.float32), "fill": np.zeros(6, np.float32)},
+                                tmp_path / "library.pq")
+    _rerun_fldpln(tmp_path, OutFLD=tmp_path / "flood.tif")
+    flood = gdal.Open(str(tmp_path / "flood.tif")).ReadAsArray()
+    assert flood.tolist() == [[0] * 5, [0] * 5, [100, 0, 0, 0, 100]]
+
+
 def test_a_batch_maps_each_run_as_it_maps_alone_reading_the_library_once(tmp_path, monkeypatch):
     """Three runs of _fldpln_depth's inputs, a flow file of three events and two of one, mapped together: each run's
     flood, depth and WSE rasters are what it maps alone, but the library's stream pixels and fills are read once for

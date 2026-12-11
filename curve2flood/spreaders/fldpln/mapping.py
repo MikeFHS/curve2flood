@@ -301,7 +301,9 @@ class FloodDepths:
         for e, d in enumerate(dofs):
             if d is not None:
                 dof[:d.size, e] = d
-        best = np.empty((cells, len(dofs)), np.float32)
+        # Cells by events, laid out events first: each event's heads are contiguous, so ``take`` copies them out in one
+        # run rather than a cell at a time across the block, at no cost in memory
+        best = np.empty((len(dofs), cells), np.float32).T
         _flood_depths(self.library, self.sources.key, dof, best)
         self._first, self._best, self._left = event, best, sum(d is not None for d in dofs)
 
