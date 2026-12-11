@@ -1133,8 +1133,10 @@ def _spread_flood_steps(
 
     flood = (percent_of_simulations(Flood_Ensemble, num_flows) if simulations is not None else
              _percent_of_events(Flood_Ensemble, num_flows))
-    if simulations is None and num_flows > 100:
-        # Rounded down to 0, a cell flooded in too few of the events drops out, and may part a patch from its stream
+    if simulations is None and num_flows > 100 and not (config.flood_waterlc_and_strm_cells or config.flood_bathy_mask):
+        # Rounded down to 0, a cell flooded in too few of the events drops out, and may part a patch from its stream.
+        # Not where water or water mask cells are added (main_flood_ouputs), which may join it to its stream again, and
+        # the patches are traced once they are
         flood = remove_cells_not_connected(flood, S)
     return flood, S, fill_below_dem, channel, S_Rast, V_Rast, Depth_Max, Slope_Max, arc_velocity
 
