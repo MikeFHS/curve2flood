@@ -141,6 +141,23 @@ def _water_and_reach(top_width, water_surface, ground, Set_Depth, TopWidthPlausi
     # How many cells the top width reaches from the stream cell
     return WSE, int(max(np.round(COMID_TW_m / dx), np.round(COMID_TW_m / dy)))
 
+# Rows of a band of the deterministic spread (see _spread): its sums, 8 bytes a cell (12 with slopes), stay in a core's
+# cache while every stream cell reaching the band adds to them
+_SPREAD_BAND_ROWS = 16
+
+@njit(cache=True, inline="always")
+def _weighted_wse_row(WSE_Times_Weight, Total_Weight, E, a):
+    """Row ``a`` of the padded sums finished: the weighted WSE where it is above a valid elevation, else NaN, in
+    place of the WSE x weight sums."""
+    nan = np.float32(np.nan)
+    for b in range(E.shape[1]):
+        elevation = E[a, b]
+        total = Total_Weight[a, b]
+        if elevation > -9998.0 and WSE_Times_Weight[a, b] > elevation * total:
+            WSE_Times_Weight[a, b] = WSE_Times_Weight[a, b] / total
+        else:
+            WSE_Times_Weight[a, b] = nan
+
 @njit(cache=True, parallel=True)
 def _spread(RR, CC, T_cells, W_cells, S_cells, E, nrows, ncols, TW_m, dx, dy, LocalFloodOption, WeightBox,
             TW_for_WeightBox_ElipseMask, TopWidthPlausibleLimit, Set_Depth, V_cells, channel, n_bands):
@@ -193,8 +210,8 @@ def _spread(RR, CC, T_cells, W_cells, S_cells, E, nrows, ncols, TW_m, dx, dy, Lo
         windows[i, 0], windows[i, 1], windows[i, 2], windows[i, 3] = r_min, r_max, c_min, c_max
         windows[i, 4], windows[i, 5] = w_r_min, w_c_min
 
-    bands = _row_bands(skip, windows, nrows + 2, n_bands)
     if LocalFloodOption:
+        bands = _row_bands(skip, windows, nrows + 2, n_bands)
         # The windows' FloodAllLocalAreas, a batch at a time in parallel, then spread like the others.  Window i's
         # cells are offsets[i] to offsets[i + 1] of the stream cells' in a row.
         offsets = np.zeros(num_nonzero + 1, dtype=np.int64)
@@ -254,47 +271,68 @@ def _spread(RR, CC, T_cells, W_cells, S_cells, E, nrows, ncols, TW_m, dx, dy, Lo
                                 slope_sums[b] = np.float32(np.float64(slope_sums[b])
                                                            + np.float64(np.float32(slope) * weights[b]) * reached)
             first = last
+        # Flood where the weighted WSE is above a valid elevation; the weighted
+        # WSE takes the place of the WSE x weight sums
+        for a in prange(nrows + 2):
+            _weighted_wse_row(WSE_Times_Weight, Total_Weight, E, a)
     else:
-        for k in prange(bands.size - 1):
-            for i in range(num_nonzero):
-                if skip[i]:
-                    continue
-                r_min, r_max, c_min, c_max = windows[i, 0], windows[i, 1], windows[i, 2], windows[i, 3]
-                w_r_min, w_c_min = windows[i, 4], windows[i, 5]
-                WSE = water[i]
-                SLOPE = slopes[i]
-                VALLEY_SLOPE = valley_slopes[i]
-                width = c_max - c_min
-                for a in range(max(r_min, bands[k]) - r_min, min(r_max, bands[k + 1]) - r_min):
-                    rr = r_min + a
-                    # The window's row of each, as a line of its own: the loop along it vectorizes
-                    weights = WeightBox[w_r_min + a, w_c_min:w_c_min + width]
-                    wse_sums = WSE_Times_Weight[rr, c_min:c_max]
-                    totals = Total_Weight[rr, c_min:c_max]
-                    for b in range(width):
-                        wse_sums[b] = np.float32(np.float64(wse_sums[b]) + WSE * np.float64(weights[b]))
-                        totals[b] += weights[b]
-
-                    # A weighted slope, for velocity: the valley's outside the channel, where there is one
-                    if has_slope:
-                        slope_sums = Slope_Times_Weight[rr, c_min:c_max]
+        # The rows in bands of _SPREAD_BAND_ROWS, few enough that a band's sums stay in the core's cache while every
+        # stream cell whose window reaches the band adds to them, and each band finished (_weighted_wse_row) while
+        # they are there. A band takes its stream cells in their order, so each cell's sums take the same
+        # contributions in the same order as one stream cell at a time over the whole raster: the same sums, to the
+        # last bit. With the stream cells by row (as _stream_cells and _positive_cells give them), a band looks
+        # only at those near it.
+        widest = 0
+        by_row = True
+        for i in range(num_nonzero):
+            if i > 0 and RR[i] < RR[i - 1]:
+                by_row = False
+            if not skip[i]:
+                widest = max(widest, RR[i] - windows[i, 0], windows[i, 1] - 1 - RR[i])
+        n_fine = (nrows + 2 + _SPREAD_BAND_ROWS - 1) // _SPREAD_BAND_ROWS
+        # Each task's bands are every n_tasks-th, so that each meets crowded and empty rows alike
+        n_tasks = max(1, min(n_fine, n_bands))
+        for task in prange(n_tasks):
+            for band in range(task, n_fine, n_tasks):
+                b0 = band * _SPREAD_BAND_ROWS
+                b1 = min(b0 + _SPREAD_BAND_ROWS, nrows + 2)
+                lo, hi = 0, num_nonzero
+                if by_row:
+                    lo = np.searchsorted(RR, b0 - widest - 1)
+                    hi = np.searchsorted(RR, b1 + widest)
+                for i in range(lo, hi):
+                    if skip[i]:
+                        continue
+                    r_min, r_max = windows[i, 0], windows[i, 1]
+                    if r_max <= b0 or r_min >= b1:
+                        continue
+                    c_min, c_max = windows[i, 2], windows[i, 3]
+                    w_r_min, w_c_min = windows[i, 4], windows[i, 5]
+                    WSE = water[i]
+                    SLOPE = slopes[i]
+                    VALLEY_SLOPE = valley_slopes[i]
+                    width = c_max - c_min
+                    for a in range(max(r_min, b0) - r_min, min(r_max, b1) - r_min):
+                        rr = r_min + a
+                        # The window's row of each, as a line of its own: the loop along it vectorizes
+                        weights = WeightBox[w_r_min + a, w_c_min:w_c_min + width]
+                        wse_sums = WSE_Times_Weight[rr, c_min:c_max]
+                        totals = Total_Weight[rr, c_min:c_max]
                         for b in range(width):
-                            slope = SLOPE
-                            if has_channel and not channel[rr - 1, c_min + b - 1]:
-                                    slope = VALLEY_SLOPE
-                            slope_sums[b] += np.float32(slope) * weights[b]
+                            wse_sums[b] = np.float32(np.float64(wse_sums[b]) + WSE * np.float64(weights[b]))
+                            totals[b] += weights[b]
 
-    # Flood where the weighted WSE is above a valid elevation; the weighted
-    # WSE takes the place of the WSE x weight sums
-    nan = np.float32(np.nan)
-    for a in prange(nrows + 2):
-        for b in range(ncols + 2):
-            elevation = E[a, b]
-            total = Total_Weight[a, b]
-            if elevation > -9998.0 and WSE_Times_Weight[a, b] > elevation * total:
-                WSE_Times_Weight[a, b] = WSE_Times_Weight[a, b] / total
-            else:
-                WSE_Times_Weight[a, b] = nan
+                        # A weighted slope, for velocity: the valley's outside the channel, where there is one
+                        if has_slope:
+                            slope_sums = Slope_Times_Weight[rr, c_min:c_max]
+                            for b in range(width):
+                                slope = SLOPE
+                                if has_channel and not channel[rr - 1, c_min + b - 1]:
+                                        slope = VALLEY_SLOPE
+                                slope_sums[b] += np.float32(slope) * weights[b]
+
+                for a in range(b0, b1):
+                    _weighted_wse_row(WSE_Times_Weight, Total_Weight, E, a)
 
     return WSE_Times_Weight, Total_Weight, Slope_Times_Weight
 
