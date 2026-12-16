@@ -43,7 +43,8 @@ def main_flood_ouputs(
         dem_projection: str,
         dem_geotransform: tuple,
         read_raster=None,
-        arc_velocity=None):
+        arc_velocity=None,
+        connected: bool = False):
     """Write the flood, depth, WSE and velocity rasters.
 
     ``Flood_Ensemble`` is the flood raster (uint8): 0 is dry, and 1-100 the
@@ -56,6 +57,10 @@ def main_flood_ouputs(
     only read: by default it reads them.  ``arc_velocity`` is ARC's velocity
     at the stream cells (a ``StreamCellValues``, see ``arc_velocities``),
     which the velocity raster keeps to, or None (see ``create_velocity``).
+    With ``connected``, every flooded cell of ``Flood_Ensemble`` is already
+    in a patch that touches a stream cell of ``S`` (as
+    ``remove_cells_not_connected`` leaves it), so the patches are only traced
+    again when cells are added.
     """
     OutVEL = config.outvel
     Flood_WaterLC_and_STRM_Cells = config.flood_waterlc_and_strm_cells
@@ -79,8 +84,9 @@ def main_flood_ouputs(
         Flood_Ensemble = Flood_Bathy_Mask_in_Flood_Map(Flood_Ensemble, mask)
         del mask
 
-    # Remove crop circles and other disconnected cells
-    Flood_Ensemble = remove_cells_not_connected(Flood_Ensemble, S)
+    # Remove crop circles and other disconnected cells: a connected flood has none, but the cells added above may
+    if not connected or Flood_WaterLC_and_STRM_Cells or config.flood_bathy_mask:
+        Flood_Ensemble = remove_cells_not_connected(Flood_Ensemble, S)
 
     if Flood_File:
         LOG.info('Creating Ensemble Flood Map...' + str(Flood_File))
